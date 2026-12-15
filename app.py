@@ -17,7 +17,7 @@ app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024  # 250 MB limit
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 DETECT_DPI = 120
-DEFAULT_CROP_DPI = 200
+DEFAULT_CROP_DPI = 300  # 250 for smaller files, 300 for max clarity
 JOB_TTL_SECONDS = 20 * 60  # Auto-clean finished jobs after 20 minutes
 
 CAPTION_RE = re.compile(r"(?i)^\s*(?:fig(?:ure|\.)?)\s*[\d]+[a-z0-9\-\.\(\)]*")
@@ -83,6 +83,23 @@ HTML_TEMPLATE = """
 
             <label><strong>Page Range (PDF only, optional):</strong></label>
             <input type="text" id="pageRange" name="page_range" placeholder="e.g. 1-5, 12 (leave blank for all pages)">
+
+            <div class="options">
+                <strong>Image Clarity (DPI):</strong><br><br>
+                <label>
+                    <input type="radio" name="crop_dpi" value="250">
+                    <strong>250 DPI</strong> (Sharp &amp; smaller file size)
+                </label>
+                <label>
+                    <input type="radio" name="crop_dpi" value="300" checked>
+                    <strong>300 DPI</strong> (Print-grade clarity)
+                </label>
+                <input type="hidden" name="enhance" value="0">
+                <label style="margin-top: 10px;">
+                    <input type="checkbox" name="enhance" value="1" checked>
+                    <strong>Crisp line sharpening</strong> (Recommended for scanned books)
+                </label>
+            </div>
 
             <div class="options">
                 <strong>Output Format:</strong><br><br>
@@ -335,7 +352,6 @@ HTML_TEMPLATE = """
                 downloadLink.textContent = st.output_mode === "zip" ? "Download ZIP Archive" : "Download JSON";
                 downloadActions.style.display = "flex";
 
-                // Auto-trigger download once ready
                 const a = document.createElement("a");
                 a.href = downloadUrl;
                 a.download = "";
@@ -469,7 +485,7 @@ def extract_pdf_text_regions(page, img_w, img_h):
 
 
 def suppress_visual_text_lines(ink):
-    """Vectorized connected-component text-line filter (100x+ faster than looping)."""
+    """Vectorized connected-component text-line filter."""
     h, w = ink.shape
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     if num_labels <= 1:
@@ -486,7 +502,6 @@ def suppress_visual_text_lines(ink):
     valid = areas >= 4
     valid[0] = False
 
-    # Drop full-page borders/dividers
     is_divider = ((widths > w * 0.75) & (heights < 10)) | ((heights > h * 0.75) & (widths < 10))
     valid &= ~is_divider
 
@@ -744,6 +759,17 @@ def sanitize_filename(name):
     return cleaned or "figure"
 
 
+def encode_figure_png(bgr, enhance=True):
+    """Applies light unsharp masking for crisp diagram lines and encodes as PNG."""
+    if bgr is None or bgr.size == 0:
+        return None
+    if enhance:
+        blur = cv2.GaussianBlur(bgr, (0, 0), sigmaX=1.0)
+        bgr = cv2.addWeighted(bgr, 1.35, blur, -0.35, 0)
+    ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    return buf.tobytes() if ok else None
+
+
 def update_job(job_id, **kwargs):
     with JOBS_LOCK:
         if job_id in JOBS:
@@ -751,7 +777,7 @@ def update_job(job_id, **kwargs):
             JOBS[job_id]["updated_at"] = time.time()
 
 
-def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, crop_dpi):
+def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, crop_dpi, enhance=True):
     out_path = f"/tmp/{job_id}_out"
     zip_file = None
 
@@ -805,8 +831,18 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
                         continue
 
                     crop_pix = page.get_pixmap(dpi=crop_dpi, clip=clip_rect, alpha=False)
-                    png_bytes = crop_pix.tobytes("png")
-                    del crop_pix
+                    crop_rgb = (
+                        np.frombuffer(crop_pix.samples, dtype=np.uint8)
+                        .reshape(crop_pix.height, crop_pix.stride)[:, :crop_pix.width * 3]
+                        .reshape(crop_pix.height, crop_pix.width, 3)
+                    )
+                    crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+                    del crop_pix, crop_rgb
+
+                    png_bytes = encode_figure_png(crop_bgr, enhance=enhance)
+                    del crop_bgr
+                    if not png_bytes:
+                        continue
 
                     label = fig["caption"] or f"fig_{idx}"
                     safe_label = sanitize_filename(label)
@@ -864,13 +900,9 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
                 oy2 = min(orig_h, int(round(cy2 * inv_scale)))
 
                 crop = bgr[oy1:oy2, ox1:ox2]
-                if crop.size == 0:
+                png_bytes = encode_figure_png(crop, enhance=enhance)
+                if not png_bytes:
                     continue
-
-                ok, buf = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-                if not ok:
-                    continue
-                png_bytes = buf.tobytes()
 
                 label = fig["caption"] or f"fig_{idx}"
                 filename = f"image_fig{idx}.png"
@@ -970,9 +1002,12 @@ def api_extract():
     page_range_str = request.form.get("page_range", "")
     try:
         crop_dpi = int(request.form.get("crop_dpi", DEFAULT_CROP_DPI))
-        crop_dpi = max(100, min(300, crop_dpi))
+        crop_dpi = max(150, min(350, crop_dpi))
     except ValueError:
         crop_dpi = DEFAULT_CROP_DPI
+
+    enhance_vals = request.form.getlist("enhance")
+    enhance = (enhance_vals[-1].lower() in ("1", "true", "yes", "on")) if enhance_vals else True
 
     job_id = str(uuid.uuid4())
     temp_in_path = f"/tmp/{job_id}{ext}"
@@ -1003,7 +1038,7 @@ def api_extract():
 
     worker = threading.Thread(
         target=run_extraction_job,
-        args=(job_id, temp_in_path, ext, output_mode, page_range_str, crop_dpi),
+        args=(job_id, temp_in_path, ext, output_mode, page_range_str, crop_dpi, enhance),
         daemon=True,
     )
     worker.start()
@@ -1012,6 +1047,8 @@ def api_extract():
         "job_id": job_id,
         "status": "queued",
         "output_mode": output_mode,
+        "crop_dpi": crop_dpi,
+        "enhance": enhance,
         "status_url": f"/api/jobs/{job_id}/status",
         "result_url": f"/api/jobs/{job_id}/result",
     }), 202
