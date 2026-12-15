@@ -1,18 +1,38 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { LogOut, Moon, ShieldCheck, Sun, FileStack } from "lucide-react";
-import type { QuotaStatus, UserProfile } from "@/lib/types";
+import Link from "next/link";
+import {
+  FileStack,
+  HardDrive,
+  Link2,
+  LogOut,
+  Moon,
+  ShieldCheck,
+  Sun,
+  Unlink,
+} from "lucide-react";
+import { getDriveConnectUrl } from "@/lib/api";
+import type { DriveStatus, QuotaStatus, UserProfile } from "@/lib/types";
 
 interface HeaderProps {
   user: UserProfile | null;
   quota: QuotaStatus | null;
+  drive: DriveStatus | null;
+  onDisconnectDrive: () => Promise<void>;
   onSignOut: () => void;
 }
 
-export default function Header({ user, quota, onSignOut }: HeaderProps) {
+export default function Header({
+  user,
+  quota,
+  drive,
+  onDisconnectDrive,
+  onSignOut,
+}: HeaderProps) {
   const [dark, setDark] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -50,7 +70,7 @@ export default function Header({ user, quota, onSignOut }: HeaderProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
       <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-2.5">
+        <Link href="/" className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-600 text-white shadow-sm">
             <FileStack className="h-5 w-5" />
           </div>
@@ -62,7 +82,7 @@ export default function Header({ user, quota, onSignOut }: HeaderProps) {
               Markdown · LaTeX · 300 DPI Figures
             </p>
           </div>
-        </div>
+        </Link>
 
         <div className="flex items-center gap-2.5">
           {quota && (
@@ -110,7 +130,7 @@ export default function Header({ user, quota, onSignOut }: HeaderProps) {
               </button>
 
               {menuOpen && (
-                <div className="absolute right-0 z-50 mt-2 w-64 rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="absolute right-0 z-50 mt-2 w-72 rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
                   <div className="border-b border-zinc-100 pb-2.5 dark:border-zinc-800">
                     <div className="flex items-center justify-between gap-2">
                       <p className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -128,7 +148,7 @@ export default function Header({ user, quota, onSignOut }: HeaderProps) {
                   </div>
 
                   {quota && (
-                    <div className="my-2.5 rounded-xl bg-zinc-50 p-2.5 text-xs dark:bg-zinc-950">
+                    <div className="mt-2.5 rounded-xl bg-zinc-50 p-2.5 text-xs dark:bg-zinc-950">
                       <div className="font-semibold text-zinc-700 dark:text-zinc-300">
                         Daily Page Quota
                       </div>
@@ -140,13 +160,59 @@ export default function Header({ user, quota, onSignOut }: HeaderProps) {
                     </div>
                   )}
 
+                  {drive && (
+                    <div className="mt-2.5 rounded-xl bg-zinc-50 p-2.5 text-xs dark:bg-zinc-950">
+                      <div className="flex items-center gap-1.5 font-semibold text-zinc-700 dark:text-zinc-300">
+                        <HardDrive className="h-3.5 w-3.5 text-blue-500" />
+                        <span>Google Drive Staging</span>
+                      </div>
+                      {drive.connected ? (
+                        <>
+                          <p className="mt-1 truncate text-emerald-600 dark:text-emerald-400">
+                            Connected{drive.email ? `: ${drive.email}` : ""}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={disconnecting}
+                            onClick={async () => {
+                              setDisconnecting(true);
+                              try {
+                                await onDisconnectDrive();
+                              } finally {
+                                setDisconnecting(false);
+                                setMenuOpen(false);
+                              }
+                            }}
+                            className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-amber-600 hover:underline disabled:opacity-60 dark:text-amber-400"
+                          >
+                            <Unlink className="h-3 w-3" />
+                            {disconnecting ? "Disconnecting..." : "Disconnect Google Drive"}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p className="mt-1 text-zinc-500 dark:text-zinc-400">
+                            Not connected
+                          </p>
+                          <a
+                            href={getDriveConnectUrl()}
+                            className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                          >
+                            <Link2 className="h-3 w-3" />
+                            Connect Google Drive
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
                       setMenuOpen(false);
                       onSignOut();
                     }}
-                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                    className="mt-2.5 flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
                   >
                     <LogOut className="h-4 w-4" />
                     Sign out

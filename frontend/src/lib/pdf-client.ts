@@ -54,7 +54,6 @@ export async function renderPdfPageToBlob(
     );
   });
 
-  // Immediately release canvas GPU/RAM memory on mobile devices
   canvas.width = 0;
   canvas.height = 0;
   page.cleanup();

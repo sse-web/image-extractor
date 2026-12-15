@@ -1,4 +1,5 @@
 import type {
+  DriveStatus,
   ExtractedPageResult,
   MeResponse,
   QuotaStatus,
@@ -32,6 +33,15 @@ export function getLoginUrl(): string {
   return `${getApiBaseUrl()}/auth/login?next=${nextOrigin}`;
 }
 
+export function getDriveConnectUrl(): string {
+  const token = getStoredToken() || "";
+  const nextOrigin =
+    typeof window !== "undefined" ? encodeURIComponent(window.location.origin) : "";
+  return `${getApiBaseUrl()}/auth/google-drive/connect?token=${encodeURIComponent(
+    token
+  )}&next=${nextOrigin}`;
+}
+
 async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const token = getStoredToken();
   const headers = new Headers(init.headers || {});
@@ -53,8 +63,20 @@ export async function fetchMe(): Promise<MeResponse> {
   return data as MeResponse;
 }
 
+export async function disconnectGoogleDrive(): Promise<DriveStatus> {
+  const res = await authFetch("/api/drive/disconnect", {
+    method: "DELETE",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || "Failed to disconnect Google Drive.");
+  }
+  return data.drive as DriveStatus;
+}
+
 export async function startExtractionJob(totalPages: number): Promise<{
   job_id: string;
+  drive_folder_name: string;
   quota: QuotaStatus;
 }> {
   const res = await authFetch("/api/jobs/start", {

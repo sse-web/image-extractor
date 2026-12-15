@@ -13,15 +13,18 @@ import {
   FileText,
   HardDrive,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Play,
   Square,
   Trash2,
+  Unlink,
   Upload,
 } from "lucide-react";
 import CustomDropdown from "./CustomDropdown";
 import type {
   DpiOption,
+  DriveStatus,
   ExtractedFigure,
   ExtractedPageResult,
   OutputMode,
@@ -31,6 +34,7 @@ import {
   cleanupJobDrive,
   extractSinglePage,
   fetchDriveFigureBlob,
+  getDriveConnectUrl,
   startExtractionJob,
 } from "@/lib/api";
 import {
@@ -42,7 +46,9 @@ import {
 
 interface ExtractorWorkspaceProps {
   quota: QuotaStatus;
+  drive: DriveStatus;
   onQuotaChange: (q: QuotaStatus) => void;
+  onDisconnectDrive: () => Promise<void>;
 }
 
 interface ReadyDownloads {
@@ -79,7 +85,9 @@ function triggerDownload(url: string, filename: string) {
 
 export default function ExtractorWorkspace({
   quota,
+  drive,
   onQuotaChange,
+  onDisconnectDrive,
 }: ExtractorWorkspaceProps) {
   const [file, setFile] = useState<File | null>(null);
   const [isPdf, setIsPdf] = useState(false);
@@ -88,6 +96,7 @@ export default function ExtractorWorkspace({
   const [dpi, setDpi] = useState<DpiOption>("300");
   const [enhance, setEnhance] = useState(true);
   const [outputMode, setOutputMode] = useState<OutputMode>("zip");
+  const [disconnectingDrive, setDisconnectingDrive] = useState(false);
 
   const [running, setRunning] = useState(false);
   const [phase, setPhase] = useState("Idle");
@@ -175,7 +184,7 @@ export default function ExtractorWorkspace({
     abortRef.current?.abort();
     const jid = activeJobIdRef.current;
     if (jid) {
-      setDriveStatus("Cleaning up Google Drive...");
+      setDriveStatus("Cleaning up your Google Drive...");
       try {
         await cleanupJobDrive(jid);
         setDriveStatus("Temporary Drive files deleted");
@@ -187,6 +196,11 @@ export default function ExtractorWorkspace({
   }
 
   async function handleStartExtraction() {
+    if (!drive.connected) {
+      setError("Connect your Google Drive first so extracted figures can be staged temporarily.");
+      return;
+    }
+
     if (!file) {
       setError("Please choose a PDF or image file first.");
       return;
@@ -222,8 +236,8 @@ export default function ExtractorWorkspace({
     setElapsedSec(0);
     setEtaSec(null);
     setSpeedSecPerPage(null);
-    setPhase("Creating temporary Google Drive workspace...");
-    setDriveStatus("Initializing temporary folder...");
+    setPhase("Creating temporary folder in your Google Drive...");
+    setDriveStatus("Creating temporary folder...");
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -241,7 +255,7 @@ export default function ExtractorWorkspace({
       jobId = started.job_id;
       activeJobIdRef.current = jobId;
       onQuotaChange(started.quota);
-      setDriveStatus("Staging figures on Google Drive...");
+      setDriveStatus(`Staging in ${started.drive_folder_name}`);
 
       const numericDpi = parseInt(dpi, 10) || 300;
 
@@ -285,9 +299,9 @@ export default function ExtractorWorkspace({
         setEtaSec(avgPerPage * Math.max(0, pagesToProcess.length - done));
       }
 
-      // Assemble Markdown file + fetch full-res figures from Google Drive
-      setPhase("Fetching full-res figures from Google Drive...");
-      setDriveStatus("Downloading staged figures from Drive...");
+      // Assemble Markdown file + fetch full-res figures from user's Google Drive
+      setPhase("Fetching full-res figures from your Google Drive...");
+      setDriveStatus("Downloading staged figures...");
 
       const zip = new JSZip();
       const figuresFolder = zip.folder("figures");
@@ -296,7 +310,11 @@ export default function ExtractorWorkspace({
         .map((p) => `<!-- Page ${p.page} -->
 
 ${p.markdown}`)
-        .join("\n\n---\n\n");
+        .join("
+
+---
+
+");
 
       const jsonPages: Array<{
         page: number;
@@ -337,7 +355,9 @@ ${p.markdown}`)
         });
       }
 
-      const baseName = file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_\-]+/g, "_") || "extracted";
+      const baseName =
+        file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_\-]+/g, "_") ||
+        "extracted";
 
       const jsonPayload = {
         source_filename: file.name,
@@ -353,8 +373,12 @@ ${p.markdown}`)
 
       setPhase("Building downloadable archive...");
       const zipBlob = await zip.generateAsync({ type: "blob" });
-      const jsonBlob = new Blob([jsonString], { type: "application/json;charset=utf-8" });
-      const mdBlob = new Blob([fullMarkdown], { type: "text/markdown;charset=utf-8" });
+      const jsonBlob = new Blob([jsonString], {
+        type: "application/json;charset=utf-8",
+      });
+      const mdBlob = new Blob([fullMarkdown], {
+        type: "text/markdown;charset=utf-8",
+      });
 
       const ready: ReadyDownloads = {
         zipUrl: URL.createObjectURL(zipBlob),
@@ -364,7 +388,6 @@ ${p.markdown}`)
       };
       setDownloads(ready);
 
-      // Trigger requested auto-download(s)
       if (outputMode === "zip" || outputMode === "both") {
         if (ready.zipUrl) triggerDownload(ready.zipUrl, `${baseName}_extracted.zip`);
       }
@@ -372,19 +395,19 @@ ${p.markdown}`)
         if (ready.jsonUrl) triggerDownload(ready.jsonUrl, `${baseName}_extracted.json`);
       }
 
-      // Immediately wipe temporary Google Drive folder
-      setPhase("Deleting temporary files from Google Drive...");
-      setDriveStatus("Deleting from Google Drive...");
+      // Immediately delete the temporary folder from the user's Google Drive
+      setPhase("Deleting temporary folder from your Google Drive...");
+      setDriveStatus("Deleting from your Drive...");
       await cleanupJobDrive(jobId);
       activeJobIdRef.current = null;
-      setDriveStatus("Deleted from Google Drive");
+      setDriveStatus("Deleted from your Drive");
       setPhase("Extraction complete");
       setEtaSec(0);
     } catch (err) {
       if (jobId) {
         try {
           await cleanupJobDrive(jobId);
-          setDriveStatus("Cleaned up from Google Drive");
+          setDriveStatus("Cleaned up from your Drive");
         } catch {
           // ignore secondary cleanup error
         }
@@ -416,12 +439,86 @@ ${p.markdown}`)
     .map((p) => `<!-- Page ${p.page} -->
 
 ${p.markdown}`)
-    .join("\n\n---\n\n");
+    .join("
 
-  const progressPct = targetCount > 0 ? Math.min(100, (processedCount / targetCount) * 100) : 0;
+---
+
+");
+
+  const progressPct =
+    targetCount > 0 ? Math.min(100, (processedCount / targetCount) * 100) : 0;
 
   return (
     <div className="space-y-6">
+      {/* Per-User Google Drive Connection Card */}
+      <section className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5 dark:border-zinc-800 dark:bg-zinc-900/70">
+        {drive.connected ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
+                <HardDrive className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  <span>Google Drive Connected</span>
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                    drive.file
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {drive.email
+                    ? `Staging figures temporarily in ${drive.email} · Deleted automatically after download`
+                    : "Staging figures temporarily in your Google Drive · Deleted automatically after download"}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={running || disconnectingDrive}
+              onClick={async () => {
+                setDisconnectingDrive(true);
+                try {
+                  await onDisconnectDrive();
+                } finally {
+                  setDisconnectingDrive(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              <Unlink className="h-3.5 w-3.5" />
+              {disconnectingDrive ? "Disconnecting..." : "Disconnect"}
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400">
+                <HardDrive className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                  Connect Your Google Drive to Stage Figures
+                </h3>
+                <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                  Uses the restricted <code className="font-mono">drive.file</code> permission:
+                  this app can only access the temporary folder it creates and deletes it
+                  immediately after download.
+                </p>
+              </div>
+            </div>
+
+            <a
+              href={getDriveConnectUrl()}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
+            >
+              <Link2 className="h-4 w-4" />
+              Connect Google Drive
+            </a>
+          </div>
+        )}
+      </section>
+
       {/* Upload & Settings Card */}
       <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm sm:p-6 dark:border-zinc-800 dark:bg-zinc-900/70">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
@@ -433,9 +530,8 @@ ${p.markdown}`)
               Your file stays in browser memory and is never saved to any server.
             </p>
           </div>
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-            <HardDrive className="h-3.5 w-3.5" />
-            Auto-cleans Google Drive after download
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-100 px-3 py-1 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+            Sequential 1-page-at-a-time processing
           </span>
         </div>
 
@@ -546,7 +642,7 @@ ${p.markdown}`)
             ) : (
               <button
                 type="button"
-                disabled={!file}
+                disabled={!file || !drive.connected}
                 onClick={handleStartExtraction}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
               >
@@ -626,7 +722,7 @@ ${p.markdown}`)
 
             <div className="col-span-2 rounded-xl border border-zinc-200/80 bg-white p-3 sm:col-span-1 dark:border-zinc-800 dark:bg-zinc-900">
               <div className="text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
-                Google Drive
+                Your Drive
               </div>
               <div className="mt-1 flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                 <Trash2 className="h-3.5 w-3.5 shrink-0" />

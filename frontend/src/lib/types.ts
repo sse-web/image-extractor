@@ -16,9 +16,16 @@ export interface QuotaStatus {
   resets_at_ist: string;
 }
 
+export interface DriveStatus {
+  connected: boolean;
+  email: string | null;
+  display_name: string | null;
+}
+
 export interface MeResponse {
   user: UserProfile;
   quota: QuotaStatus;
+  drive: DriveStatus;
 }
 
 export interface ExtractedFigure {

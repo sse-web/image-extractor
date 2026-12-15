@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "SSE Doc Extractor — Markdown, LaTeX & Figures",
   description:
-    "Extract Markdown text, LaTeX equations, and crisp 300 DPI figures page by page without storing your PDFs.",
+    "Extract Markdown text, LaTeX equations, and crisp 300 DPI figures page by page using your own Google Drive with automatic cleanup.",
 };
 
 export default function RootLayout({
