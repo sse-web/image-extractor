@@ -534,13 +534,21 @@ def api_extract_page():
 
     enhance_raw = (request.form.get("enhance") or "1").lower()
     enhance = enhance_raw in ("1", "true", "yes", "on")
+    engine = (request.form.get("engine") or "non_ai").strip().lower()
+    embedded_text = request.form.get("embedded_text") or ""
 
     page_bytes = file.read()
     if not page_bytes:
         return jsonify({"error": "Uploaded page image is empty."}), 400
 
     try:
-        result = analyze_page_image(page_bytes, page_number=page_number, enhance=enhance)
+        result = analyze_page_image(
+            page_bytes,
+            page_number=page_number,
+            enhance=enhance,
+            engine=engine,
+            embedded_text=embedded_text,
+        )
         del page_bytes
 
         folder_id = job["drive_folder_id"]
