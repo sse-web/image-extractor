@@ -62,5 +62,5 @@ export interface ExtractedPageResult {
 
 export type OutputMode = "zip" | "json" | "both";
 export type DpiOption = "250" | "300";
-
 export type ConcurrencyOption = "1" | "2" | "3";
+export type EngineOption = "non_ai" | "ai";

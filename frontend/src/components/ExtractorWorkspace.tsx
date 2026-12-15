@@ -26,6 +26,7 @@ import type {
   ConcurrencyOption,
   DpiOption,
   DriveStatus,
+  EngineOption,
   ExtractedFigure,
   ExtractedPageResult,
   OutputMode,
@@ -42,7 +43,7 @@ import {
   blobToBase64DataUri,
   loadPdfFromMemory,
   parsePageRange,
-  renderPdfPageToBlob,
+  renderPdfPageAndExtractText,
 } from "@/lib/pdf-client";
 
 interface ExtractorWorkspaceProps {
@@ -94,6 +95,7 @@ export default function ExtractorWorkspace({
   const [isPdf, setIsPdf] = useState(false);
   const [pdfTotalPages, setPdfTotalPages] = useState(0);
   const [pageRange, setPageRange] = useState("");
+  const [engine, setEngine] = useState<EngineOption>("non_ai");
   const [dpi, setDpi] = useState<DpiOption>("300");
   const [concurrency, setConcurrency] = useState<ConcurrencyOption>("3");
   const [enhance, setEnhance] = useState(true);
@@ -263,15 +265,16 @@ export default function ExtractorWorkspace({
         Math.max(1, parseInt(concurrency, 10) || 3)
       );
 
-      // Serialize canvas rendering in browser while overlapping network + Gemini extraction across workers
       let renderChain: Promise<void> = Promise.resolve();
-      const renderPageSerialized = (pageNum: number): Promise<Blob> => {
+      const renderPageSerialized = (
+        pageNum: number
+      ): Promise<{ blob: Blob; embeddedText: string }> => {
         if (!isPdf || !pdfDocRef.current) {
-          return Promise.resolve(file);
+          return Promise.resolve({ blob: file, embeddedText: "" });
         }
         const doc = pdfDocRef.current;
         const nextTask = renderChain.then(() =>
-          renderPdfPageToBlob(doc, pageNum, numericDpi)
+          renderPdfPageAndExtractText(doc, pageNum, numericDpi)
         );
         renderChain = nextTask.then(
           () => {},
@@ -293,12 +296,12 @@ export default function ExtractorWorkspace({
 
           const pageNum = pagesToProcess[idx];
           setPhase(
-            workerCount > 1
-              ? `Extracting in parallel (${workerCount}x) — Page ${pageNum}...`
-              : `Extracting Markdown, LaTeX & figures — Page ${pageNum}...`
+            engine === "non_ai"
+              ? `Extracting locally (No AI) — Page ${pageNum}...`
+              : `Extracting with Gemini Vision — Page ${pageNum}...`
           );
 
-          const pageBlob = await renderPageSerialized(pageNum);
+          const { blob: pageBlob, embeddedText } = await renderPageSerialized(pageNum);
           if (controller.signal.aborted) {
             throw new DOMException("Extraction cancelled by user.", "AbortError");
           }
@@ -308,13 +311,14 @@ export default function ExtractorWorkspace({
             pageNumber: pageNum,
             pageBlob,
             enhance,
+            engine,
+            embeddedText,
             signal: controller.signal,
           });
 
           resultsByIndex.set(idx, pageRes);
           completedCounter += 1;
 
-          // Keep live preview strictly ordered by page number
           const orderedSoFar = Array.from(resultsByIndex.entries())
             .sort((a, b) => a[0] - b[0])
             .map((entry) => entry[1]);
@@ -337,7 +341,6 @@ export default function ExtractorWorkspace({
         (_, idx) => resultsByIndex.get(idx)!
       );
 
-      // Fetch full-res figures from Google Drive in concurrent batches of 4
       setPhase("Fetching full-res figures from your Google Drive...");
       setDriveStatus("Downloading staged figures...");
 
@@ -414,6 +417,7 @@ export default function ExtractorWorkspace({
 
       const jsonPayload = {
         source_filename: file.name,
+        engine,
         total_pages_extracted: collectedPages.length,
         total_figures: jsonPages.reduce((acc, p) => acc + p.figures.length, 0),
         dpi: numericDpi,
@@ -448,7 +452,6 @@ export default function ExtractorWorkspace({
         if (ready.jsonUrl) triggerDownload(ready.jsonUrl, `${baseName}_extracted.json`);
       }
 
-      // Immediately delete the temporary folder from the user's Google Drive
       setPhase("Deleting temporary folder from your Google Drive...");
       setDriveStatus("Deleting from your Drive...");
       await cleanupJobDrive(jobId);
@@ -578,7 +581,9 @@ export default function ExtractorWorkspace({
             </p>
           </div>
           <span className="sse-inset sse-text-secondary inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold">
-            Fast compressed page pipeline
+            {engine === "non_ai"
+              ? "Non-AI LaTeX + Figures · Zero API limits"
+              : "Gemini Vision AI · LaTeX mode"}
           </span>
         </div>
 
@@ -604,7 +609,30 @@ export default function ExtractorWorkspace({
         </label>
 
         {/* Settings Grid */}
-        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div>
+            <span className="sse-text-muted mb-1.5 block text-[11px] font-bold uppercase tracking-wide">
+              Extraction Engine
+            </span>
+            <CustomSelect
+              value={engine}
+              disabled={running}
+              onChange={(val) => setEngine(val as EngineOption)}
+              options={[
+                {
+                  value: "non_ai",
+                  label: "Fast Non-AI (LaTeX + Figures)",
+                  description: "2D LaTeX parser + OpenCV crops + OCR",
+                },
+                {
+                  value: "ai",
+                  label: "Gemini AI (LaTeX Vision)",
+                  description: "AI math & scanned equation parser",
+                },
+              ]}
+            />
+          </div>
+
           <div>
             <span className="sse-text-muted mb-1.5 block text-[11px] font-bold uppercase tracking-wide">
               Page Range {isPdf && pdfTotalPages > 0 ? `(1–${pdfTotalPages})` : ""}
@@ -672,7 +700,7 @@ export default function ExtractorWorkspace({
 
           <div>
             <span className="sse-text-muted mb-1.5 block text-[11px] font-bold uppercase tracking-wide">
-              Auto-Download Format
+              Download Format
             </span>
             <CustomSelect
               value={outputMode}
@@ -687,7 +715,7 @@ export default function ExtractorWorkspace({
                 {
                   value: "json",
                   label: "JSON Only (Base64)",
-                  description: "Markdown, LaTeX & embedded images",
+                  description: "Markdown & embedded images",
                 },
                 {
                   value: "both",
@@ -855,7 +883,7 @@ export default function ExtractorWorkspace({
         </section>
       )}
 
-      {/* Live Preview: Extracted Figures & Markdown/LaTeX */}
+      {/* Live Preview: Extracted Figures & Markdown */}
       {pagesOutput.length > 0 && (
         <section className="sse-card rounded-2xl p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -905,7 +933,7 @@ export default function ExtractorWorkspace({
           {activeTab === "figures" ? (
             allFigures.length === 0 ? (
               <p className="sse-text-muted py-6 text-center text-xs">
-                No diagrams detected so far (math equations are preserved as LaTeX in the Markdown tab).
+                No diagrams detected on the processed pages.
               </p>
             ) : (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">

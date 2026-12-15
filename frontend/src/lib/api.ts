@@ -1,6 +1,7 @@
 import type {
   DriveStatus,
   ExtractedPageResult,
+  EngineOption,
   LauncherAppItem,
   MeResponse,
   QuotaStatus,
@@ -122,13 +123,19 @@ export async function extractSinglePage(params: {
   pageNumber: number;
   pageBlob: Blob;
   enhance: boolean;
+  engine: EngineOption;
+  embeddedText?: string;
   signal?: AbortSignal;
 }): Promise<ExtractedPageResult> {
   const fd = new FormData();
   fd.append("job_id", params.jobId);
   fd.append("page_number", String(params.pageNumber));
   fd.append("enhance", params.enhance ? "1" : "0");
-  fd.append("file", params.pageBlob, `page_${params.pageNumber}.png`);
+  fd.append("engine", params.engine);
+  if (params.embeddedText) {
+    fd.append("embedded_text", params.embeddedText);
+  }
+  fd.append("file", params.pageBlob, `page_${params.pageNumber}.jpg`);
 
   const res = await authFetch("/api/extract-page", {
     method: "POST",
