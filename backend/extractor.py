@@ -28,8 +28,12 @@ def _get_rapid_ocr():
     if _OCR_ENGINE is None:
         with _OCR_LOCK:
             if _OCR_ENGINE is None:
-                from rapidocr_onnxruntime import RapidOCR
-                _OCR_ENGINE = RapidOCR()
+                try:
+                    from rapidocr import RapidOCR
+                    _OCR_ENGINE = ("v3", RapidOCR())
+                except ImportError:
+                    from rapidocr_onnxruntime import RapidOCR as LegacyRapidOCR
+                    _OCR_ENGINE = ("legacy", LegacyRapidOCR())
     return _OCR_ENGINE
 
 
@@ -565,19 +569,35 @@ def _ocr_page_with_rapidocr(bgr):
     else:
         img = bgr
 
-    ocr = _get_rapid_ocr()
-    res, _ = ocr(img)
-    if not res:
-        return ""
-
+    mode, ocr = _get_rapid_ocr()
     lines = []
-    for item in res:
-        box, text, conf = item[0], str(item[1]).strip(), float(item[2])
-        if not text or conf < 0.45:
-            continue
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        lines.append((min(ys), min(xs), text))
+
+    if mode == "v3":
+        out = ocr(img)
+        boxes = getattr(out, "boxes", None)
+        txts = getattr(out, "txts", None)
+        scores = getattr(out, "scores", None)
+        if boxes is None or not txts:
+            return ""
+        for idx, (box, raw_t) in enumerate(zip(boxes, txts)):
+            text = str(raw_t).strip()
+            conf = float(scores[idx]) if scores is not None and idx < len(scores) else 1.0
+            if not text or conf < 0.45:
+                continue
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            lines.append((min(ys), min(xs), text))
+    else:
+        res, _ = ocr(img)
+        if not res:
+            return ""
+        for item in res:
+            box, text, conf = item[0], str(item[1]).strip(), float(item[2])
+            if not text or conf < 0.45:
+                continue
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            lines.append((min(ys), min(xs), text))
 
     lines.sort(key=lambda t: (int(t[0] // 18), t[1]))
     return "\n".join(t[2] for t in lines).strip()
