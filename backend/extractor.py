@@ -51,7 +51,6 @@ def _parse_gemini_json(raw_text):
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        # Attempt to salvage outermost JSON object
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
@@ -83,7 +82,6 @@ def _snap_crop_tight(bgr, box_2d):
         return None
 
     ymin, xmin, ymax, xmax = [float(v) for v in box_2d]
-    # Guard against out-of-range or inverted coordinates
     ymin, ymax = sorted((max(0.0, min(1000.0, ymin)), max(0.0, min(1000.0, ymax))))
     xmin, xmax = sorted((max(0.0, min(1000.0, xmin)), max(0.0, min(1000.0, xmax))))
 
@@ -95,7 +93,6 @@ def _snap_crop_tight(bgr, box_2d):
     if (x2 - x1) < 24 or (y2 - y1) < 24:
         return None
 
-    # Expand slightly by 1.2% first so slightly tight vision boxes don't clip arrow tips
     pad_in_x = max(4, int(round(w * 0.010)))
     pad_in_y = max(4, int(round(h * 0.008)))
     rx1 = max(0, x1 - pad_in_x)
@@ -107,7 +104,6 @@ def _snap_crop_tight(bgr, box_2d):
     if roi.size == 0:
         return None
 
-    # Trim excess pure-white outer border inside ROI using dual grayscale + colour ink check
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     content = (gray < 235) | (hsv[:, :, 1] > 28)
@@ -237,7 +233,6 @@ def analyze_page_image(image_bytes, page_number, enhance=True):
         png_bytes = encode_png(crop_bgr, enhance=enhance)
         thumb_uri = encode_preview_thumb(crop_bgr)
 
-        # Replace [[FIG_k]] or [[fig_k]] placeholder inside Markdown with relative figure path
         md_img = f"\n\n![{label}](figures/{filename})\n\n"
         placeholder_re = re.compile(rf"\[\[\s*(?:FIG_{idx}|{re.escape(fig_id)})\s*\]\]", re.IGNORECASE)
         if placeholder_re.search(markdown):
@@ -254,7 +249,6 @@ def analyze_page_image(image_bytes, page_number, enhance=True):
             "preview_data_uri": thumb_uri,
         })
 
-    # Clean up any leftover unmatched [[FIG_n]] placeholders
     markdown = re.sub(r"\[\[\s*FIG_\d+\s*\]\]", "", markdown, flags=re.IGNORECASE)
     markdown = re.sub(r"\n{3,}", "\n\n", markdown).strip()
 

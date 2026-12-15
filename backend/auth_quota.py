@@ -1,9 +1,12 @@
 import os
+import base64
+import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import jwt
 import requests
+from cryptography.fernet import Fernet
 from flask import request, jsonify, g
 from pymongo import MongoClient, ASCENDING
 
@@ -28,7 +31,9 @@ def get_db():
             [("user_id", ASCENDING), ("date_ist", ASCENDING)],
             unique=True,
         )
+        _db.user_drive_tokens.create_index([("user_id", ASCENDING)], unique=True)
         _db.extraction_jobs.create_index([("job_id", ASCENDING)], unique=True)
+        _db.extraction_jobs.create_index([("user_id", ASCENDING)])
         _db.extraction_jobs.create_index([("updated_at", ASCENDING)])
     return _db
 
@@ -38,6 +43,24 @@ def get_jwt_secret():
     if not secret:
         raise RuntimeError("JWT_SECRET environment variable is not set.")
     return secret
+
+
+def _get_fernet():
+    digest = hashlib.sha256(get_jwt_secret().encode("utf-8")).digest()
+    key = base64.urlsafe_b64encode(digest)
+    return Fernet(key)
+
+
+def encrypt_secret(plaintext):
+    if not plaintext:
+        return ""
+    return _get_fernet().encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(ciphertext):
+    if not ciphertext:
+        return ""
+    return _get_fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
 
 
 def get_ist_date_str():
@@ -96,6 +119,24 @@ def verify_oauth_state(state_token):
     data = jwt.decode(state_token, get_jwt_secret(), algorithms=["HS256"])
     if data.get("typ") != "oauth_state":
         raise ValueError("Invalid OAuth state token.")
+    return data
+
+
+def create_drive_oauth_state(user_id, frontend_origin):
+    payload = {
+        "typ": "drive_oauth_state",
+        "sub": str(user_id),
+        "nonce": secrets.token_urlsafe(16),
+        "next": frontend_origin,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+
+
+def verify_drive_oauth_state(state_token):
+    data = jwt.decode(state_token, get_jwt_secret(), algorithms=["HS256"])
+    if data.get("typ") != "drive_oauth_state" or not data.get("sub"):
+        raise ValueError("Invalid Google Drive OAuth state token.")
     return data
 
 
@@ -184,6 +225,103 @@ def exchange_sse_oauth_code(code, redirect_uri):
     }
 
 
+# ==============================================================================
+# PER-USER GOOGLE DRIVE TOKEN STORAGE IN MONGODB
+# ==============================================================================
+def save_user_drive_tokens(
+    user_id,
+    access_token,
+    refresh_token=None,
+    expiry_iso=None,
+    drive_email="",
+    drive_name="",
+):
+    db = get_db()
+    existing = db.user_drive_tokens.find_one({"user_id": user_id})
+
+    enc_refresh = encrypt_secret(refresh_token) if refresh_token else (
+        existing.get("refresh_token_enc", "") if existing else ""
+    )
+    if not enc_refresh:
+        raise RuntimeError(
+            "Google did not return a refresh token. Please remove app access in your Google Account "
+            "security settings and reconnect Google Drive."
+        )
+
+    now = datetime.now(timezone.utc)
+    update_doc = {
+        "user_id": user_id,
+        "access_token_enc": encrypt_secret(access_token),
+        "refresh_token_enc": enc_refresh,
+        "expiry_iso": expiry_iso or "",
+        "drive_email": drive_email or (existing.get("drive_email", "") if existing else ""),
+        "drive_name": drive_name or (existing.get("drive_name", "") if existing else ""),
+        "updated_at": now,
+    }
+
+    db.user_drive_tokens.update_one(
+        {"user_id": user_id},
+        {
+            "$set": update_doc,
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+
+
+def get_user_drive_tokens(user_id):
+    db = get_db()
+    doc = db.user_drive_tokens.find_one({"user_id": user_id})
+    if not doc:
+        return None
+    return {
+        "user_id": user_id,
+        "access_token": decrypt_secret(doc.get("access_token_enc", "")),
+        "refresh_token": decrypt_secret(doc.get("refresh_token_enc", "")),
+        "expiry_iso": doc.get("expiry_iso") or "",
+        "drive_email": doc.get("drive_email") or "",
+        "drive_name": doc.get("drive_name") or "",
+    }
+
+
+def update_user_drive_access_token(user_id, access_token, expiry_iso=""):
+    db = get_db()
+    db.user_drive_tokens.update_one(
+        {"user_id": user_id},
+        {
+            "$set": {
+                "access_token_enc": encrypt_secret(access_token),
+                "expiry_iso": expiry_iso or "",
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+    )
+
+
+def get_user_drive_status(user_id):
+    db = get_db()
+    doc = db.user_drive_tokens.find_one({"user_id": user_id})
+    if not doc or not doc.get("refresh_token_enc"):
+        return {
+            "connected": False,
+            "email": None,
+            "display_name": None,
+        }
+    return {
+        "connected": True,
+        "email": doc.get("drive_email") or None,
+        "display_name": doc.get("drive_name") or "Google Drive",
+    }
+
+
+def delete_user_drive_tokens(user_id):
+    db = get_db()
+    db.user_drive_tokens.delete_one({"user_id": user_id})
+
+
+# ==============================================================================
+# DAILY QUOTA STORAGE IN MONGODB
+# ==============================================================================
 def get_quota_status(user_id, role):
     unlimited = is_unlimited_role(role)
     today = get_ist_date_str()

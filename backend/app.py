@@ -13,18 +13,25 @@ from auth_quota import (
     get_db,
     create_oauth_state,
     verify_oauth_state,
+    create_drive_oauth_state,
+    verify_drive_oauth_state,
     create_session_token,
+    verify_session_token,
     exchange_sse_oauth_code,
+    get_user_drive_status,
     get_quota_status,
     check_can_consume_pages,
     increment_daily_usage,
     require_auth,
 )
 from drive_client import (
+    build_drive_auth_url,
+    exchange_and_store_drive_code,
     create_job_folder,
     upload_png_bytes,
     download_file_bytes,
     delete_folder_permanently,
+    revoke_and_disconnect_user_drive,
 )
 from extractor import analyze_page_image
 
@@ -36,6 +43,10 @@ JOB_TTL_MINUTES = int(os.environ.get("JOB_TTL_MINUTES", "30"))
 
 def _get_allowed_origin():
     return os.environ.get("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+
+
+def _get_backend_public_url():
+    return os.environ.get("BACKEND_PUBLIC_URL", request.url_root.rstrip("/")).rstrip("/")
 
 
 @app.after_request
@@ -57,13 +68,13 @@ def health():
 
 
 # ==============================================================================
-# SSE ACCOUNTS OAUTH 2.0 ROUTES
+# SSE ACCOUNTS OAUTH 2.0 ROUTES (USER LOGIN)
 # ==============================================================================
 @app.route("/auth/login", methods=["GET"])
 def auth_login():
     authorize_url = os.environ.get("SSE_OAUTH_AUTHORIZE_URL")
     client_id = os.environ.get("SSE_OAUTH_CLIENT_ID")
-    backend_public = os.environ.get("BACKEND_PUBLIC_URL", request.url_root.rstrip("/")).rstrip("/")
+    backend_public = _get_backend_public_url()
     scopes = os.environ.get("SSE_OAUTH_SCOPES", "openid profile email")
     frontend_url = request.args.get("next") or _get_allowed_origin()
 
@@ -98,8 +109,7 @@ def auth_callback():
     try:
         state_data = verify_oauth_state(state)
         frontend_url = state_data.get("next") or fallback_frontend
-        backend_public = os.environ.get("BACKEND_PUBLIC_URL", request.url_root.rstrip("/")).rstrip("/")
-        redirect_uri = f"{backend_public}/auth/callback"
+        redirect_uri = f"{_get_backend_public_url()}/auth/callback"
 
         user = exchange_sse_oauth_code(code, redirect_uri)
         session_jwt = create_session_token(user)
@@ -109,12 +119,85 @@ def auth_callback():
         return redirect(f"{fallback_frontend}/auth/callback#{err_qs}")
 
 
+# ==============================================================================
+# PER-USER GOOGLE DRIVE OAUTH 2.0 ROUTES (drive.file SCOPE)
+# ==============================================================================
+@app.route("/auth/google-drive/connect", methods=["GET"])
+def auth_google_drive_connect():
+    token = (request.args.get("token") or "").strip()
+    frontend_url = (request.args.get("next") or _get_allowed_origin()).rstrip("/")
+    if not token:
+        return redirect(f"{frontend_url}/?drive_error=missing_session_token")
+
+    try:
+        user = verify_session_token(token)
+        state = create_drive_oauth_state(user["id"], frontend_url)
+        redirect_uri = f"{_get_backend_public_url()}/auth/google-drive/callback"
+        return redirect(build_drive_auth_url(redirect_uri, state))
+    except Exception as exc:
+        err_qs = urlencode({"drive_error": str(exc)})
+        return redirect(f"{frontend_url}/?{err_qs}")
+
+
+@app.route("/auth/google-drive/callback", methods=["GET"])
+def auth_google_drive_callback():
+    error = request.args.get("error")
+    code = request.args.get("code")
+    state = request.args.get("state")
+    fallback_frontend = _get_allowed_origin()
+
+    if error:
+        err_qs = urlencode({"drive_error": error})
+        return redirect(f"{fallback_frontend}/?{err_qs}")
+
+    if not code or not state:
+        return redirect(f"{fallback_frontend}/?drive_error=missing_code_or_state")
+
+    try:
+        state_data = verify_drive_oauth_state(state)
+        user_id = state_data["sub"]
+        frontend_url = (state_data.get("next") or fallback_frontend).rstrip("/")
+        redirect_uri = f"{_get_backend_public_url()}/auth/google-drive/callback"
+
+        exchange_and_store_drive_code(user_id, code, redirect_uri)
+        return redirect(f"{frontend_url}/?drive=connected")
+    except Exception as exc:
+        err_qs = urlencode({"drive_error": str(exc)})
+        return redirect(f"{fallback_frontend}/?{err_qs}")
+
+
+@app.route("/api/drive/disconnect", methods=["DELETE", "POST"])
+@require_auth
+def api_drive_disconnect():
+    user = g.user
+    db = get_db()
+
+    # Clean up any open temporary job folders in this user's Drive before revoking access
+    open_jobs = list(db.extraction_jobs.find({"user_id": user["id"]}))
+    for job in open_jobs:
+        try:
+            delete_folder_permanently(user["id"], job.get("drive_folder_id"))
+        except Exception:
+            pass
+        db.extraction_jobs.delete_one({"_id": job["_id"]})
+
+    revoke_and_disconnect_user_drive(user["id"])
+    return jsonify({
+        "drive": get_user_drive_status(user["id"]),
+    })
+
+
 @app.route("/api/me", methods=["GET"])
 @require_auth
 def api_me():
     user = g.user
     quota = get_quota_status(user["id"], user["role"])
-    return jsonify({"user": user, "quota": quota})
+    drive = get_user_drive_status(user["id"])
+    return jsonify({
+        "user": user,
+        "quota": quota,
+        "drive": drive,
+    })
 
 
 # ==============================================================================
@@ -127,9 +210,11 @@ def _sweep_stale_jobs_async():
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=JOB_TTL_MINUTES)
             stale = list(db.extraction_jobs.find({"updated_at": {"$lt": cutoff}}).limit(20))
             for job in stale:
+                uid = job.get("user_id")
                 folder_id = job.get("drive_folder_id")
                 try:
-                    delete_folder_permanently(folder_id)
+                    if uid and folder_id:
+                        delete_folder_permanently(uid, folder_id)
                 except Exception:
                     pass
                 db.extraction_jobs.delete_one({"_id": job["_id"]})
@@ -148,6 +233,13 @@ def api_jobs_start():
     _sweep_stale_jobs_async()
 
     user = g.user
+    drive = get_user_drive_status(user["id"])
+    if not drive["connected"]:
+        return jsonify({
+            "error": "Connect your Google Drive first so extracted figures can be staged temporarily.",
+            "code": "DRIVE_NOT_CONNECTED",
+        }), 400
+
     payload = request.get_json(silent=True) or {}
     planned_pages = int(payload.get("total_pages") or 1)
 
@@ -166,9 +258,11 @@ def api_jobs_start():
 
     job_id = str(uuid.uuid4())
     try:
-        folder_id = create_job_folder(job_id)
+        folder_id, folder_name = create_job_folder(user["id"], job_id)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc), "code": "DRIVE_NOT_CONNECTED"}), 400
     except Exception as exc:
-        return jsonify({"error": f"Could not create temporary Google Drive folder: {exc}"}), 500
+        return jsonify({"error": f"Could not create temporary folder in your Google Drive: {exc}"}), 500
 
     now = datetime.now(timezone.utc)
     db = get_db()
@@ -176,6 +270,8 @@ def api_jobs_start():
         "job_id": job_id,
         "user_id": user["id"],
         "drive_folder_id": folder_id,
+        "drive_folder_name": folder_name,
+        "status": "active",
         "files": [],
         "created_at": now,
         "updated_at": now,
@@ -183,6 +279,7 @@ def api_jobs_start():
 
     return jsonify({
         "job_id": job_id,
+        "drive_folder_name": folder_name,
         "quota": quota,
     }), 201
 
@@ -233,11 +330,12 @@ def api_extract_page():
         file_records = []
 
         for fig in result["figures"]:
-            drive_file_id = upload_png_bytes(folder_id, fig["filename"], fig["png_bytes"])
+            drive_file_id = upload_png_bytes(user["id"], folder_id, fig["filename"], fig["png_bytes"])
             file_records.append({
                 "drive_file_id": drive_file_id,
                 "filename": fig["filename"],
                 "page": page_number,
+                "uploaded_at": datetime.now(timezone.utc),
             })
             response_figures.append({
                 "figure_id": fig["figure_id"],
@@ -282,14 +380,14 @@ def api_job_download_file(job_id, drive_file_id):
         return jsonify({"error": "File does not belong to this job."}), 404
 
     try:
-        png_bytes = download_file_bytes(drive_file_id)
+        png_bytes = download_file_bytes(user["id"], drive_file_id)
         return Response(
             png_bytes,
             mimetype="image/png",
             headers={"Content-Disposition": f'inline; filename="{match["filename"]}"'},
         )
     except Exception as exc:
-        return jsonify({"error": f"Could not fetch staged figure from Drive: {exc}"}), 500
+        return jsonify({"error": f"Could not fetch staged figure from your Google Drive: {exc}"}), 500
 
 
 @app.route("/api/jobs/<job_id>/cleanup", methods=["DELETE", "POST"])
@@ -303,9 +401,9 @@ def api_job_cleanup(job_id):
 
     folder_id = job.get("drive_folder_id")
     try:
-        delete_folder_permanently(folder_id)
+        delete_folder_permanently(user["id"], folder_id)
     except Exception as exc:
-        return jsonify({"error": f"Failed to delete temporary Drive folder: {exc}"}), 500
+        return jsonify({"error": f"Failed to delete temporary folder from your Drive: {exc}"}), 500
 
     db.extraction_jobs.delete_one({"_id": job["_id"]})
     return jsonify({"status": "cleaned", "job_id": job_id})

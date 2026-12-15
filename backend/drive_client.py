@@ -1,86 +1,162 @@
 import io
 import os
-import json
-import threading
-from google.oauth2 import service_account
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+import requests
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
-_creds_lock = threading.Lock()
-_cached_creds = None
+from auth_quota import (
+    get_user_drive_tokens,
+    save_user_drive_tokens,
+    update_user_drive_access_token,
+    delete_user_drive_tokens,
+)
+
+# Non-sensitive per-file scope: app can ONLY access folders/files it creates itself
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
 
-def _get_credentials():
-    """
-    Supports two Google Drive auth modes:
-      1. OAuth2 Refresh Token (recommended for personal Gmail Google Drive)
-      2. Service Account JSON (for Google Workspace Shared Drives)
-    """
-    global _cached_creds
-    with _creds_lock:
-        if _cached_creds is not None:
-            if getattr(_cached_creds, "expired", False) and getattr(_cached_creds, "refresh_token", None):
-                _cached_creds.refresh(Request())
-            return _cached_creds
-
-        client_id = os.environ.get("GOOGLE_DRIVE_CLIENT_ID")
-        client_secret = os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET")
-        refresh_token = os.environ.get("GOOGLE_DRIVE_REFRESH_TOKEN")
-
-        if client_id and client_secret and refresh_token:
-            creds = Credentials(
-                token=None,
-                refresh_token=refresh_token,
-                token_uri="https://oauth2.googleapis.com/token",
-                client_id=client_id,
-                client_secret=client_secret,
-                scopes=DRIVE_SCOPES,
-            )
-            creds.refresh(Request())
-            _cached_creds = creds
-            return _cached_creds
-
-        sa_raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
-        if sa_raw:
-            info = json.loads(sa_raw)
-            creds = service_account.Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
-            _cached_creds = creds
-            return _cached_creds
-
+def _get_google_client_config():
+    client_id = os.environ.get("GOOGLE_DRIVE_CLIENT_ID")
+    client_secret = os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET")
+    if not client_id or not client_secret:
         raise RuntimeError(
-            "Google Drive credentials are not configured. Set GOOGLE_DRIVE_CLIENT_ID / "
-            "GOOGLE_DRIVE_CLIENT_SECRET / GOOGLE_DRIVE_REFRESH_TOKEN or GOOGLE_SERVICE_ACCOUNT_JSON."
+            "Google Drive OAuth client credentials are not configured on the server "
+            "(GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET)."
         )
+    return client_id, client_secret
 
 
-def _build_service():
-    creds = _get_credentials()
+def build_drive_auth_url(redirect_uri, state):
+    client_id, _ = _get_google_client_config()
+    params = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": DRIVE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+    })
+    return f"{GOOGLE_AUTH_URL}?{params}"
+
+
+def exchange_and_store_drive_code(user_id, code, redirect_uri):
+    client_id, client_secret = _get_google_client_config()
+    resp = requests.post(
+        GOOGLE_TOKEN_URL,
+        data={
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        },
+        headers={"Accept": "application/json"},
+        timeout=20,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Google Drive token exchange failed ({resp.status_code}): {resp.text[:300]}")
+
+    data = resp.json()
+    access_token = data.get("access_token")
+    refresh_token = data.get("refresh_token")
+    expires_in = int(data.get("expires_in") or 3500)
+    if not access_token:
+        raise RuntimeError("Google OAuth did not return an access token.")
+
+    expiry_dt = datetime.now(timezone.utc) + timedelta(seconds=max(60, expires_in - 60))
+    expiry_iso = expiry_dt.isoformat()
+
+    # Fetch connected Google Drive owner email/displayName using the newly issued token
+    drive_email = ""
+    drive_name = "Google Drive"
+    try:
+        creds = Credentials(
+            token=access_token,
+            refresh_token=refresh_token,
+            token_uri=GOOGLE_TOKEN_URL,
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=[DRIVE_SCOPE],
+        )
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        about = service.about().get(fields="user(emailAddress,displayName)").execute()
+        uinfo = about.get("user") or {}
+        drive_email = uinfo.get("emailAddress") or ""
+        drive_name = uinfo.get("displayName") or drive_email or "Google Drive"
+    except Exception:
+        pass
+
+    save_user_drive_tokens(
+        user_id=user_id,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expiry_iso=expiry_iso,
+        drive_email=drive_email,
+        drive_name=drive_name,
+    )
+
+
+def _get_user_service(user_id):
+    token_record = get_user_drive_tokens(user_id)
+    if not token_record or not token_record.get("refresh_token"):
+        raise PermissionError("Google Drive is not connected for your account.")
+
+    client_id, client_secret = _get_google_client_config()
+    expiry_naive_utc = None
+    if token_record.get("expiry_iso"):
+        try:
+            dt = datetime.fromisoformat(token_record["expiry_iso"])
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            expiry_naive_utc = dt
+        except ValueError:
+            expiry_naive_utc = None
+
+    creds = Credentials(
+        token=token_record.get("access_token") or None,
+        refresh_token=token_record["refresh_token"],
+        token_uri=GOOGLE_TOKEN_URL,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=[DRIVE_SCOPE],
+        expiry=expiry_naive_utc,
+    )
+
+    if not creds.valid or creds.expired:
+        creds.refresh(Request())
+        new_expiry_iso = (
+            creds.expiry.replace(tzinfo=timezone.utc).isoformat()
+            if creds.expiry
+            else ""
+        )
+        update_user_drive_access_token(user_id, creds.token, new_expiry_iso)
+
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def create_job_folder(job_id):
-    parent_id = os.environ.get("GOOGLE_DRIVE_PARENT_FOLDER_ID")
-    service = _build_service()
+def create_job_folder(user_id, job_id):
+    """Creates a temporary staging folder inside the user's own Google Drive."""
+    service = _get_user_service(user_id)
+    folder_name = f"SSE_Extractor_Temp_{job_id[:8]}"
     metadata = {
-        "name": f"sse_job_{job_id}",
+        "name": folder_name,
         "mimeType": "application/vnd.google-apps.folder",
     }
-    if parent_id:
-        metadata["parents"] = [parent_id]
-
-    folder = (
-        service.files()
-        .create(body=metadata, fields="id", supportsAllDrives=True)
-        .execute()
-    )
-    return folder["id"]
+    folder = service.files().create(body=metadata, fields="id, name").execute()
+    return folder["id"], folder.get("name") or folder_name
 
 
-def upload_png_bytes(folder_id, filename, png_bytes):
-    service = _build_service()
+def upload_png_bytes(user_id, folder_id, filename, png_bytes):
+    service = _get_user_service(user_id)
     media = MediaIoBaseUpload(io.BytesIO(png_bytes), mimetype="image/png", resumable=False)
     metadata = {
         "name": filename,
@@ -88,15 +164,15 @@ def upload_png_bytes(folder_id, filename, png_bytes):
     }
     created = (
         service.files()
-        .create(body=metadata, media_body=media, fields="id, name, size", supportsAllDrives=True)
+        .create(body=metadata, media_body=media, fields="id, name, size")
         .execute()
     )
     return created["id"]
 
 
-def download_file_bytes(file_id):
-    service = _build_service()
-    req = service.files().get_media(fileId=file_id, supportsAllDrives=True)
+def download_file_bytes(user_id, file_id):
+    service = _get_user_service(user_id)
+    req = service.files().get_media(fileId=file_id)
     buf = io.BytesIO()
     downloader = MediaIoBaseDownload(buf, req)
     done = False
@@ -105,14 +181,30 @@ def download_file_bytes(file_id):
     return buf.getvalue()
 
 
-def delete_folder_permanently(folder_id):
-    """Permanently deletes a job folder and all files inside it from Google Drive."""
+def delete_folder_permanently(user_id, folder_id):
+    """Permanently deletes the temporary folder & all staged figures from the user's Google Drive."""
     if not folder_id:
         return
-    service = _build_service()
+    service = _get_user_service(user_id)
     try:
-        service.files().delete(fileId=folder_id, supportsAllDrives=True).execute()
+        service.files().delete(fileId=folder_id).execute()
     except Exception as exc:
-        # Ignore 404 (already deleted)
         if "404" not in str(exc):
             raise
+
+
+def revoke_and_disconnect_user_drive(user_id):
+    token_record = get_user_drive_tokens(user_id)
+    if token_record:
+        tok = token_record.get("refresh_token") or token_record.get("access_token")
+        if tok:
+            try:
+                requests.post(
+                    GOOGLE_REVOKE_URL,
+                    params={"token": tok},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    timeout=10,
+                )
+            except Exception:
+                pass
+    delete_user_drive_tokens(user_id)
