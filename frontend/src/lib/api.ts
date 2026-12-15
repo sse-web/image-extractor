@@ -1,0 +1,127 @@
+import type {
+  ExtractedPageResult,
+  MeResponse,
+  QuotaStatus,
+} from "./types";
+
+const TOKEN_KEY = "sse_extractor_token";
+
+export function getApiBaseUrl(): string {
+  const raw = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:5000";
+  return raw.replace(/\/+$/, "");
+}
+
+export function getStoredToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.localStorage.getItem(TOKEN_KEY);
+}
+
+export function setStoredToken(token: string): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearStoredToken(): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.removeItem(TOKEN_KEY);
+}
+
+export function getLoginUrl(): string {
+  const nextOrigin =
+    typeof window !== "undefined" ? encodeURIComponent(window.location.origin) : "";
+  return `${getApiBaseUrl()}/auth/login?next=${nextOrigin}`;
+}
+
+async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers || {});
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return fetch(`${getApiBaseUrl()}${path}`, {
+    ...init,
+    headers,
+  });
+}
+
+export async function fetchMe(): Promise<MeResponse> {
+  const res = await authFetch("/api/me");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || "Failed to verify session.");
+  }
+  return data as MeResponse;
+}
+
+export async function startExtractionJob(totalPages: number): Promise<{
+  job_id: string;
+  quota: QuotaStatus;
+}> {
+  const res = await authFetch("/api/jobs/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ total_pages: totalPages }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || "Could not start extraction job.");
+  }
+  return data;
+}
+
+export async function extractSinglePage(params: {
+  jobId: string;
+  pageNumber: number;
+  pageBlob: Blob;
+  enhance: boolean;
+  signal?: AbortSignal;
+}): Promise<ExtractedPageResult> {
+  const fd = new FormData();
+  fd.append("job_id", params.jobId);
+  fd.append("page_number", String(params.pageNumber));
+  fd.append("enhance", params.enhance ? "1" : "0");
+  fd.append("file", params.pageBlob, `page_${params.pageNumber}.png`);
+
+  const res = await authFetch("/api/extract-page", {
+    method: "POST",
+    body: fd,
+    signal: params.signal,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to extract page ${params.pageNumber}.`);
+  }
+  return data as ExtractedPageResult;
+}
+
+export async function fetchDriveFigureBlob(
+  jobId: string,
+  driveFileId: string,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const res = await authFetch(`/api/jobs/${jobId}/file/${driveFileId}`, {
+    method: "GET",
+    signal,
+  });
+  if (!res.ok) {
+    let msg = "Failed to fetch figure from Google Drive.";
+    try {
+      const err = await res.json();
+      if (err.error) msg = err.error;
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(msg);
+  }
+  return res.blob();
+}
+
+export async function cleanupJobDrive(jobId: string): Promise<void> {
+  const res = await authFetch(`/api/jobs/${jobId}/cleanup`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || "Failed to clean up temporary Google Drive folder.");
+  }
+}
