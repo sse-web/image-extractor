@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { CustomSelect } from "./CustomSelect";
 import type {
+  ConcurrencyOption,
   DpiOption,
   DriveStatus,
   ExtractedFigure,
@@ -94,6 +95,7 @@ export default function ExtractorWorkspace({
   const [pdfTotalPages, setPdfTotalPages] = useState(0);
   const [pageRange, setPageRange] = useState("");
   const [dpi, setDpi] = useState<DpiOption>("300");
+  const [concurrency, setConcurrency] = useState<ConcurrencyOption>("3");
   const [enhance, setEnhance] = useState(true);
   const [outputMode, setOutputMode] = useState<OutputMode>("zip");
   const [disconnectingDrive, setDisconnectingDrive] = useState(false);
@@ -105,7 +107,6 @@ export default function ExtractorWorkspace({
 
   const [targetCount, setTargetCount] = useState(0);
   const [processedCount, setProcessedCount] = useState(0);
-  const [currentPageNum, setCurrentPageNum] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [etaSec, setEtaSec] = useState<number | null>(null);
   const [speedSecPerPage, setSpeedSecPerPage] = useState<number | null>(null);
@@ -232,7 +233,6 @@ export default function ExtractorWorkspace({
     setRunning(true);
     setTargetCount(pagesToProcess.length);
     setProcessedCount(0);
-    setCurrentPageNum(pagesToProcess[0]);
     setElapsedSec(0);
     setEtaSec(null);
     setSpeedSecPerPage(null);
@@ -248,7 +248,7 @@ export default function ExtractorWorkspace({
     }, 500);
 
     let jobId: string | null = null;
-    const collectedPages: ExtractedPageResult[] = [];
+    const resultsByIndex = new Map<number, ExtractedPageResult>();
 
     try {
       const started = await startExtractionJob(pagesToProcess.length);
@@ -258,48 +258,86 @@ export default function ExtractorWorkspace({
       setDriveStatus(`Staging in ${started.drive_folder_name}`);
 
       const numericDpi = parseInt(dpi, 10) || 300;
+      const workerCount = Math.min(
+        pagesToProcess.length,
+        Math.max(1, parseInt(concurrency, 10) || 3)
+      );
 
-      // Sequential page-by-page loop: Page 1 -> Page 2 -> Page 3...
-      for (let i = 0; i < pagesToProcess.length; i++) {
-        if (controller.signal.aborted) {
-          throw new DOMException("Extraction cancelled by user.", "AbortError");
+      // Serialize canvas rendering in browser while overlapping network + Gemini extraction across workers
+      let renderChain: Promise<void> = Promise.resolve();
+      const renderPageSerialized = (pageNum: number): Promise<Blob> => {
+        if (!isPdf || !pdfDocRef.current) {
+          return Promise.resolve(file);
         }
+        const doc = pdfDocRef.current;
+        const nextTask = renderChain.then(() =>
+          renderPdfPageToBlob(doc, pageNum, numericDpi)
+        );
+        renderChain = nextTask.then(
+          () => {},
+          () => {}
+        );
+        return nextTask;
+      };
 
-        const pageNum = pagesToProcess[i];
-        setCurrentPageNum(pageNum);
-        setPhase(`Rendering page ${pageNum} in browser...`);
+      let nextIdx = 0;
+      let completedCounter = 0;
 
-        const pageBlob =
-          isPdf && pdfDocRef.current
-            ? await renderPdfPageToBlob(pdfDocRef.current, pageNum, numericDpi)
-            : file;
+      const worker = async () => {
+        while (true) {
+          if (controller.signal.aborted) {
+            throw new DOMException("Extraction cancelled by user.", "AbortError");
+          }
+          const idx = nextIdx++;
+          if (idx >= pagesToProcess.length) break;
 
-        if (controller.signal.aborted) {
-          throw new DOMException("Extraction cancelled by user.", "AbortError");
+          const pageNum = pagesToProcess[idx];
+          setPhase(
+            workerCount > 1
+              ? `Extracting in parallel (${workerCount}x) — Page ${pageNum}...`
+              : `Extracting Markdown, LaTeX & figures — Page ${pageNum}...`
+          );
+
+          const pageBlob = await renderPageSerialized(pageNum);
+          if (controller.signal.aborted) {
+            throw new DOMException("Extraction cancelled by user.", "AbortError");
+          }
+
+          const pageRes = await extractSinglePage({
+            jobId: jobId!,
+            pageNumber: pageNum,
+            pageBlob,
+            enhance,
+            signal: controller.signal,
+          });
+
+          resultsByIndex.set(idx, pageRes);
+          completedCounter += 1;
+
+          // Keep live preview strictly ordered by page number
+          const orderedSoFar = Array.from(resultsByIndex.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map((entry) => entry[1]);
+          setPagesOutput(orderedSoFar);
+          onQuotaChange(pageRes.quota);
+
+          setProcessedCount(completedCounter);
+          const nowElapsed = (Date.now() - startMs) / 1000;
+          const avgPerPage = nowElapsed / completedCounter;
+          setSpeedSecPerPage(avgPerPage);
+          setEtaSec(
+            avgPerPage * Math.max(0, pagesToProcess.length - completedCounter)
+          );
         }
+      };
 
-        setPhase(`Extracting Markdown, LaTeX & figures — Page ${pageNum}...`);
-        const pageRes = await extractSinglePage({
-          jobId,
-          pageNumber: pageNum,
-          pageBlob,
-          enhance,
-          signal: controller.signal,
-        });
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-        collectedPages.push(pageRes);
-        setPagesOutput([...collectedPages]);
-        onQuotaChange(pageRes.quota);
+      const collectedPages = pagesToProcess.map(
+        (_, idx) => resultsByIndex.get(idx)!
+      );
 
-        const done = i + 1;
-        setProcessedCount(done);
-        const nowElapsed = (Date.now() - startMs) / 1000;
-        const avgPerPage = nowElapsed / done;
-        setSpeedSecPerPage(avgPerPage);
-        setEtaSec(avgPerPage * Math.max(0, pagesToProcess.length - done));
-      }
-
-      // Assemble Markdown file + fetch full-res figures from user's Google Drive
+      // Fetch full-res figures from Google Drive in concurrent batches of 4
       setPhase("Fetching full-res figures from your Google Drive...");
       setDriveStatus("Downloading staged figures...");
 
@@ -307,49 +345,68 @@ export default function ExtractorWorkspace({
       const figuresFolder = zip.folder("figures");
 
       const fullMarkdown = collectedPages
-        .map((p) => `<!-- Page ${p.page} -->
-
-${p.markdown}`)
+        .map((p) => `<!-- Page ${p.page} -->\n\n${p.markdown}`)
         .join("\n\n---\n\n");
 
-      const jsonPages: Array<{
-        page: number;
-        markdown: string;
-        figures: Array<{
+      const flatTasks: Array<{
+        pageIdx: number;
+        fig: ExtractedFigure;
+      }> = [];
+      collectedPages.forEach((p, pageIdx) => {
+        for (const fig of p.figures) {
+          flatTasks.push({ pageIdx, fig });
+        }
+      });
+
+      const fetchedByPage: Array<
+        Array<{
           figure_id: string;
           label: string;
           filename: string;
           bbox: [number, number, number, number];
           data_uri: string;
-        }>;
-      }> = [];
+        }>
+      > = collectedPages.map(() => []);
 
-      for (const pageRes of collectedPages) {
-        const jsonFigs = [];
-        for (const fig of pageRes.figures) {
-          const fullBlob = await fetchDriveFigureBlob(
-            jobId,
-            fig.drive_file_id,
-            controller.signal
-          );
-          if (figuresFolder) {
-            figuresFolder.file(fig.filename, fullBlob);
-          }
-          const b64Uri = await blobToBase64DataUri(fullBlob);
-          jsonFigs.push({
-            figure_id: fig.figure_id,
-            label: fig.label,
-            filename: fig.filename,
-            bbox: fig.bbox,
-            data_uri: b64Uri,
-          });
+      const DOWNLOAD_BATCH = 4;
+      for (let i = 0; i < flatTasks.length; i += DOWNLOAD_BATCH) {
+        if (controller.signal.aborted) {
+          throw new DOMException("Extraction cancelled by user.", "AbortError");
         }
-        jsonPages.push({
-          page: pageRes.page,
-          markdown: pageRes.markdown,
-          figures: jsonFigs,
-        });
+        const slice = flatTasks.slice(i, i + DOWNLOAD_BATCH);
+        const batchResults = await Promise.all(
+          slice.map(async ({ pageIdx, fig }) => {
+            const fullBlob = await fetchDriveFigureBlob(
+              jobId!,
+              fig.drive_file_id,
+              controller.signal
+            );
+            if (figuresFolder) {
+              figuresFolder.file(fig.filename, fullBlob);
+            }
+            const b64Uri = await blobToBase64DataUri(fullBlob);
+            return {
+              pageIdx,
+              entry: {
+                figure_id: fig.figure_id,
+                label: fig.label,
+                filename: fig.filename,
+                bbox: fig.bbox,
+                data_uri: b64Uri,
+              },
+            };
+          })
+        );
+        for (const item of batchResults) {
+          fetchedByPage[item.pageIdx].push(item.entry);
+        }
       }
+
+      const jsonPages = collectedPages.map((p, idx) => ({
+        page: p.page,
+        markdown: p.markdown,
+        figures: fetchedByPage[idx],
+      }));
 
       const baseName =
         file.name.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_\-]+/g, "_") ||
@@ -432,9 +489,7 @@ ${p.markdown}`)
   );
 
   const combinedMarkdown = pagesOutput
-    .map((p) => `<!-- Page ${p.page} -->
-
-${p.markdown}`)
+    .map((p) => `<!-- Page ${p.page} -->\n\n${p.markdown}`)
     .join("\n\n---\n\n");
 
   const progressPct =
@@ -523,7 +578,7 @@ ${p.markdown}`)
             </p>
           </div>
           <span className="sse-inset sse-text-secondary inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold">
-            Sequential 1-page-at-a-time extraction
+            Fast compressed page pipeline
           </span>
         </div>
 
@@ -549,7 +604,7 @@ ${p.markdown}`)
         </label>
 
         {/* Settings Grid */}
-        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <span className="sse-text-muted mb-1.5 block text-[11px] font-bold uppercase tracking-wide">
               Page Range {isPdf && pdfTotalPages > 0 ? `(1–${pdfTotalPages})` : ""}
@@ -580,8 +635,36 @@ ${p.markdown}`)
                 },
                 {
                   value: "250",
-                  label: "250 DPI (Balanced)",
-                  description: "Crisp figures with smaller ZIP size",
+                  label: "250 DPI (Faster)",
+                  description: "Crisp figures with faster rendering",
+                },
+              ]}
+            />
+          </div>
+
+          <div>
+            <span className="sse-text-muted mb-1.5 block text-[11px] font-bold uppercase tracking-wide">
+              Parallel Speed
+            </span>
+            <CustomSelect
+              value={concurrency}
+              disabled={running || !isPdf}
+              onChange={(val) => setConcurrency(val as ConcurrencyOption)}
+              options={[
+                {
+                  value: "3",
+                  label: "Turbo (3 pages parallel)",
+                  description: "Fastest multi-page extraction",
+                },
+                {
+                  value: "2",
+                  label: "Balanced (2 pages parallel)",
+                  description: "Smooth on slower connections",
+                },
+                {
+                  value: "1",
+                  label: "Strict 1-by-1",
+                  description: "One page at a time",
                 },
               ]}
             />
@@ -647,7 +730,7 @@ ${p.markdown}`)
                 className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 py-2.5 text-xs font-extrabold text-white shadow-lg shadow-emerald-600/20 transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
-                Extract Page by Page
+                Extract Pages
               </button>
             )}
           </div>
