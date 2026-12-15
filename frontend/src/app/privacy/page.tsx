@@ -2,15 +2,15 @@ import Link from "next/link";
 
 export default function PrivacyPolicyPage() {
   return (
-    <main className="mx-auto max-w-3xl px-4 py-12 text-sm leading-relaxed text-zinc-700 dark:text-zinc-300">
-      <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">
+    <div className="sse-card mx-auto max-w-3xl rounded-3xl p-6 text-sm leading-relaxed sm:p-8">
+      <h1 className="sse-text-primary text-2xl font-black">
         Privacy Policy — SSE Doc Extractor
       </h1>
-      <p className="mt-1 text-xs text-zinc-500">Last updated: December 15, 2026</p>
+      <p className="sse-text-muted mt-1 text-xs">Last updated: December 15, 2026</p>
 
-      <section className="mt-6 space-y-5">
+      <section className="sse-text-secondary mt-6 space-y-5 text-xs leading-relaxed sm:text-sm">
         <div>
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+          <h2 className="sse-text-primary text-base font-bold">
             1. Account Information We Collect
           </h2>
           <p className="mt-1">
@@ -22,7 +22,7 @@ export default function PrivacyPolicyPage() {
         </div>
 
         <div>
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+          <h2 className="sse-text-primary text-base font-bold">
             2. Zero Permanent Storage of Uploaded Documents
           </h2>
           <p className="mt-1">
@@ -34,7 +34,7 @@ export default function PrivacyPolicyPage() {
         </div>
 
         <div>
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+          <h2 className="sse-text-primary text-base font-bold">
             3. Google Drive API &amp; Temporary Folder Staging
           </h2>
           <p className="mt-1">
@@ -51,14 +51,14 @@ export default function PrivacyPolicyPage() {
         </div>
 
         <div>
-          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+          <h2 className="sse-text-primary text-base font-bold">
             4. Contact
           </h2>
           <p className="mt-1">
             For privacy or data removal inquiries, contact{" "}
             <a
               href="mailto:suryakantmaurya2007@gmail.com"
-              className="text-blue-600 underline dark:text-blue-400"
+              className="text-emerald-400 underline"
             >
               suryakantmaurya2007@gmail.com
             </a>
@@ -68,10 +68,10 @@ export default function PrivacyPolicyPage() {
       </section>
 
       <div className="mt-8">
-        <Link href="/" className="text-blue-600 hover:underline dark:text-blue-400">
+        <Link href="/" className="text-xs font-bold text-emerald-400 hover:underline">
           ← Back to SSE Doc Extractor
         </Link>
       </div>
-    </main>
+    </div>
   );
 }

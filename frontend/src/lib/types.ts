@@ -4,7 +4,10 @@ export interface UserProfile {
   username: string;
   email: string;
   avatar: string;
+  discordId?: string;
   role: string;
+  sseRoles?: string[];
+  isAdmin: boolean;
 }
 
 export interface QuotaStatus {
@@ -22,10 +25,23 @@ export interface DriveStatus {
   display_name: string | null;
 }
 
+export interface LauncherAppItem {
+  id: string;
+  name: string;
+  href: string;
+  domain: string;
+  badge: string;
+  accent: string;
+  icon: string | null;
+  iconSvg: string | null;
+}
+
 export interface MeResponse {
+  authenticated: boolean;
   user: UserProfile;
   quota: QuotaStatus;
   drive: DriveStatus;
+  accountsUrl?: string;
 }
 
 export interface ExtractedFigure {

@@ -1,6 +1,7 @@
 import type {
   DriveStatus,
   ExtractedPageResult,
+  LauncherAppItem,
   MeResponse,
   QuotaStatus,
 } from "./types";
@@ -9,6 +10,12 @@ const TOKEN_KEY = "sse_extractor_token";
 
 export function getApiBaseUrl(): string {
   const raw = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:5000";
+  return raw.replace(/\/+$/, "");
+}
+
+export function getDefaultAccountsUrl(): string {
+  const raw =
+    process.env.NEXT_PUBLIC_SSE_ACCOUNTS_URL || "https://sse-account.vercel.app";
   return raw.replace(/\/+$/, "");
 }
 
@@ -27,10 +34,11 @@ export function clearStoredToken(): void {
   window.localStorage.removeItem(TOKEN_KEY);
 }
 
-export function getLoginUrl(): string {
-  const nextOrigin =
+export function getLoginUrl(nextPath = "/"): string {
+  const origin =
     typeof window !== "undefined" ? encodeURIComponent(window.location.origin) : "";
-  return `${getApiBaseUrl()}/auth/login?next=${nextOrigin}`;
+  const next = encodeURIComponent(nextPath || "/");
+  return `${getApiBaseUrl()}/auth/login?origin=${origin}&next=${next}`;
 }
 
 export function getDriveConnectUrl(): string {
@@ -51,6 +59,7 @@ async function authFetch(path: string, init: RequestInit = {}): Promise<Response
   return fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers,
+    cache: "no-store",
   });
 }
 
@@ -61,6 +70,23 @@ export async function fetchMe(): Promise<MeResponse> {
     throw new Error(data.error || "Failed to verify session.");
   }
   return data as MeResponse;
+}
+
+export async function fetchLauncherApps(): Promise<{
+  apps: LauncherAppItem[];
+  accountsUrl: string;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/api/launcher-apps`, {
+    cache: "no-store",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error("Could not load SSE launcher apps.");
+  }
+  return {
+    apps: Array.isArray(data.apps) ? (data.apps as LauncherAppItem[]) : [],
+    accountsUrl: String(data.accountsUrl || getDefaultAccountsUrl()),
+  };
 }
 
 export async function disconnectGoogleDrive(): Promise<DriveStatus> {
