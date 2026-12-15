@@ -310,11 +310,7 @@ export default function ExtractorWorkspace({
         .map((p) => `<!-- Page ${p.page} -->
 
 ${p.markdown}`)
-        .join("
-
----
-
-");
+        .join("\n\n---\n\n");
 
       const jsonPages: Array<{
         page: number;
@@ -439,11 +435,7 @@ ${p.markdown}`)
     .map((p) => `<!-- Page ${p.page} -->
 
 ${p.markdown}`)
-    .join("
-
----
-
-");
+    .join("\n\n---\n\n");
 
   const progressPct =
     targetCount > 0 ? Math.min(100, (processedCount / targetCount) * 100) : 0;
