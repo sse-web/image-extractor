@@ -16,11 +16,12 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024  # 250 MB limit
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-DETECT_DPI = 120
-DEFAULT_CROP_DPI = 300  # 250 for smaller files, 300 for max clarity
-JOB_TTL_SECONDS = 20 * 60  # Auto-clean finished jobs after 20 minutes
+DETECT_TARGET_WIDTH = 1000  # Consistent Pass-1 scale across small & large PDFs
+DEFAULT_CROP_DPI = 300      # 250 for smaller files, 300 for max clarity
+JOB_TTL_SECONDS = 20 * 60   # Auto-clean finished jobs after 20 minutes
 
 CAPTION_RE = re.compile(r"(?i)^\s*(?:fig(?:ure|\.)?)\s*[\d]+[a-z0-9\-\.\(\)]*")
+QR_DETECTOR = cv2.QRCodeDetector()
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -185,8 +186,7 @@ HTML_TEMPLATE = """
             sec = Math.max(0, Math.round(sec));
             const m = Math.floor(sec / 60);
             const s = sec % 60;
-            if (m > 0) return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-            return `00:${String(s).padStart(2, "0")}`;
+            return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
         }
 
         function formatEta(sec) {
@@ -260,7 +260,7 @@ HTML_TEMPLATE = """
                     return;
                 }
 
-                statusText.textContent = "Extracting figures...";
+                statusText.textContent = "Scanning pages...";
                 pollStatus(data.job_id);
                 pollTimer = setInterval(() => pollStatus(data.job_id), 500);
             } catch (err) {
@@ -292,8 +292,9 @@ HTML_TEMPLATE = """
                 }
 
                 if (st.status === "processing" || st.status === "queued") {
+                    const phase = st.phase || "Extracting";
                     statusText.textContent = st.current_page
-                        ? `Extracting page ${st.current_page}...`
+                        ? `${phase} — page ${st.current_page}...`
                         : "Queued...";
                     etaVal.textContent = formatEta(st.eta_seconds);
                 } else if (st.status === "failed") {
@@ -409,25 +410,74 @@ def parse_page_range(range_str, total_pages):
     return sorted(pages)
 
 
-def build_ink_mask(gray):
-    """Normalizes uneven scan lighting and returns dark ink pixels."""
-    h, w = gray.shape
+def build_ink_and_chrome_masks(bgr):
+    """
+    Normalizes scan lighting, suppresses faint grey watermarks, and strips
+    edge-touching headers, side page tabs, and attached corner ornaments.
+    """
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
     small = cv2.resize(gray, (max(1, w // 8), max(1, h // 8)), interpolation=cv2.INTER_AREA)
-    bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    bg_small = cv2.dilate(small, bg_kernel)
-    bg_small = cv2.GaussianBlur(bg_small, (11, 11), 0)
+    bg_small = cv2.GaussianBlur(
+        cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))),
+        (11, 11),
+        0,
+    )
     bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
-
     norm = cv2.divide(gray, np.maximum(bg, 1), scale=255)
-    ink = (norm < 210).astype(np.uint8) * 255
 
-    # Strip thin outer scan border artifacts (1.2% margin)
-    mx, my = max(4, int(w * 0.012)), max(4, int(h * 0.012))
-    ink[:my, :] = 0
-    ink[h - my:, :] = 0
-    ink[:, :mx] = 0
-    ink[:, w - mx:] = 0
-    return ink
+    # Dual threshold keeps dark ink while ignoring faint grey watermarks
+    ink = ((norm < 200) & (gray < 212)).astype(np.uint8) * 255
+
+    # Catch coloured page chrome touching outer borders (e.g. NCERT headers & side tabs)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    color_edge_src = ((hsv[:, :, 1] > 45) & (hsv[:, :, 2] < 240)).astype(np.uint8) * 255
+    edge_union = cv2.bitwise_or(ink, color_edge_src)
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(edge_union, connectivity=8)
+    mx = max(5, int(w * 0.008))
+    my = max(5, int(h * 0.008))
+
+    chrome_lut = np.zeros(n, dtype=np.uint8)
+    for lbl in range(1, n):
+        x, y, cw, ch, _ = stats[lbl]
+        touches_edge = (x <= mx or y <= my or (x + cw) >= (w - mx) or (y + ch) >= (h - my))
+        if touches_edge and (cw * ch) < (w * h * 0.35):
+            chrome_lut[lbl] = 255
+
+    chrome_mask = chrome_lut[labels]
+    ink_clean = ink.copy()
+    ink_clean[chrome_mask > 0] = 0
+
+    # Dilate edge-chrome mask to catch detached stems of corner header ornaments
+    kx = max(25, int(w * 0.045))
+    ky = max(20, int(h * 0.025))
+    chrome_dil = cv2.dilate(chrome_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kx, ky)))
+
+    n2, labels2, stats2, _ = cv2.connectedComponentsWithStats(ink_clean, connectivity=8)
+    drop_lut = np.zeros(n2, dtype=np.uint8)
+    for lbl in range(1, n2):
+        x, y, cw, ch, _ = stats2[lbl]
+        in_chrome_band = (
+            y < int(h * 0.125)
+            or (y + ch) > int(h * 0.945)
+            or x < int(w * 0.12)
+            or (x + cw) > int(w * 0.88)
+        )
+        if in_chrome_band and cw < int(w * 0.25) and ch < int(h * 0.14):
+            if np.any(chrome_dil[y:y + ch, x:x + cw] > 0):
+                drop_lut[lbl] = 255
+    ink_clean[drop_lut[labels2] > 0] = 0
+
+    # Strip remaining 1% outer scan border artifacts
+    bx, by = max(4, int(w * 0.01)), max(4, int(h * 0.01))
+    ink_clean[:by, :] = 0
+    ink_clean[h - by:, :] = 0
+    ink_clean[:, :bx] = 0
+    ink_clean[:, w - bx:] = 0
+
+    return ink_clean
 
 
 def extract_pdf_text_regions(page, img_w, img_h):
@@ -476,7 +526,7 @@ def extract_pdf_text_regions(page, img_w, img_h):
             is_prose = (
                 len(raw_text) >= 10
                 or (len(words) >= 2 and len(alpha_words) >= 1)
-                or (x1 - x0) > int(img_w * 0.14)
+                or (x1 - x0) > int(img_w * 0.16)
             )
             if is_prose:
                 prose_boxes.append((x0, y0, x1, y1))
@@ -484,59 +534,123 @@ def extract_pdf_text_regions(page, img_w, img_h):
     return prose_boxes, caption_items
 
 
-def suppress_visual_text_lines(ink):
-    """Vectorized connected-component text-line filter."""
+def is_display_heading(roi_ink, page_h, page_w):
+    """Detects horizontal display headings (CHAPTER 2, EXERCISES) and vertical titles (SUMMARY)."""
+    rh, rw = roi_ink.shape[:2]
+    if rh == 0 or rw == 0:
+        return False
+    aspect = rw / float(rh)
+
+    n, _, stats, _ = cv2.connectedComponentsWithStats(roi_ink, connectivity=8)
+    if n <= 4:
+        return False
+
+    ws = stats[1:, cv2.CC_STAT_WIDTH]
+    hs = stats[1:, cv2.CC_STAT_HEIGHT]
+    areas = stats[1:, cv2.CC_STAT_AREA]
+
+    keep = areas >= 15
+    if np.count_nonzero(keep) < 4:
+        return False
+    ws, hs = ws[keep], hs[keep]
+
+    # Horizontal single-row display heading
+    if aspect >= 2.2 and rh < page_h * 0.075:
+        med_h = float(np.median(hs))
+        if med_h >= 12:
+            tall_letters = hs >= med_h * 0.65
+            if np.count_nonzero(tall_letters) >= 4:
+                th = hs[tall_letters]
+                if (np.std(th) / max(med_h, 1.0)) < 0.22 and (rh <= med_h * 1.85):
+                    return True
+
+    # Vertical single-column rotated display heading
+    if aspect <= 0.45 and rw < page_w * 0.11:
+        med_w = float(np.median(ws))
+        if med_w >= 12:
+            wide_letters = ws >= med_w * 0.65
+            if np.count_nonzero(wide_letters) >= 4:
+                tw = ws[wide_letters]
+                if (np.std(tw) / max(med_w, 1.0)) < 0.22 and (rw <= med_w * 1.85):
+                    return True
+
+    return False
+
+
+def is_qr_code(bgr_crop):
+    """Detects square B&W QR codes via OpenCV QRCodeDetector."""
+    ch, cw = bgr_crop.shape[:2]
+    if ch < 35 or cw < 35:
+        return False
+    aspect = cw / float(ch)
+    if not (0.72 <= aspect <= 1.38):
+        return False
+
+    hsv = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2HSV)
+    if (hsv[:, :, 1] > 40).mean() > 0.08:
+        return False
+
+    ok, _ = QR_DETECTOR.detect(bgr_crop)
+    if ok:
+        return True
+
+    padded = cv2.copyMakeBorder(bgr_crop, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    ok, _ = QR_DETECTOR.detect(padded)
+    return bool(ok)
+
+
+def detect_visual_prose_blocks(ink, seed_mask):
+    """
+    Detects body-text lines from character-height components (allowing touching words).
+    Distinguishes wide prose lines & stacked paragraphs from short diagram labels.
+    """
     h, w = ink.shape
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    if num_labels <= 1:
-        return ink, []
+    text_only = cv2.bitwise_and(ink, cv2.bitwise_not(seed_mask))
 
-    widths = stats[:, cv2.CC_STAT_WIDTH]
-    heights = stats[:, cv2.CC_STAT_HEIGHT]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(text_only, connectivity=8)
+    if n <= 1:
+        return []
+
+    ws = stats[:, cv2.CC_STAT_WIDTH]
+    hs = stats[:, cv2.CC_STAT_HEIGHT]
     areas = stats[:, cv2.CC_STAT_AREA]
+    char_min_h = max(4, int(h * 0.0035))
+    char_max_h = max(18, int(h * 0.018))
 
-    char_min_h = max(5, int(h * 0.0045))
-    char_max_h = max(20, int(h * 0.022))
-    char_max_w = max(20, int(w * 0.026))
+    is_char = (areas >= 4) & (hs >= char_min_h) & (hs <= char_max_h) & (ws <= int(w * 0.28))
+    is_char[0] = False
 
-    valid = areas >= 4
-    valid[0] = False
+    lut = np.zeros(n, dtype=np.uint8)
+    lut[is_char] = 255
+    tmask = lut[labels]
 
-    is_divider = ((widths > w * 0.75) & (heights < 10)) | ((heights > h * 0.75) & (widths < 10))
-    valid &= ~is_divider
+    kx = max(10, int(w * 0.015))
+    line_dil = cv2.dilate(tmask, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, 2)))
+    cnts, _ = cv2.findContours(line_dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    aspect = widths / np.maximum(heights, 1).astype(np.float32)
-    is_char = valid & (heights >= char_min_h) & (heights <= char_max_h) & (widths <= char_max_w) & (aspect < 3.2)
-    is_graphic = valid & ~is_char
+    candidates = []
+    for c in cnts:
+        x, y, cw, ch = cv2.boundingRect(c)
+        if cw >= int(w * 0.14) and ch <= int(h * 0.026) and (cw / float(ch)) >= 4.0:
+            candidates.append((x, y, x + cw, y + ch))
 
-    char_lut = np.zeros(num_labels, dtype=np.uint8)
-    graphic_lut = np.zeros(num_labels, dtype=np.uint8)
-    char_lut[is_char] = 255
-    graphic_lut[is_graphic] = 255
+    prose_boxes = []
+    for i, (x1, y1, x2, y2) in enumerate(candidates):
+        if (x2 - x1) >= int(w * 0.26):
+            prose_boxes.append((x1, y1, x2, y2))
+            continue
 
-    char_mask = char_lut[labels]
-    graphic_mask = graphic_lut[labels]
+        neighbors = 0
+        for j, (ox1, oy1, ox2, oy2) in enumerate(candidates):
+            if i == j:
+                continue
+            vdist = min(abs(oy1 - y2), abs(y1 - oy2))
+            if vdist <= int(h * 0.045) and abs(ox1 - x1) <= int(w * 0.035):
+                neighbors += 1
+        if neighbors >= 2:
+            prose_boxes.append((x1, y1, x2, y2))
 
-    horiz_k = max(10, int(w * 0.015))
-    line_dilated = cv2.dilate(
-        char_mask,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (horiz_k, 3)),
-        iterations=1,
-    )
-    contours, _ = cv2.findContours(line_dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    detected_text_boxes = []
-    min_line_w = max(55, int(w * 0.085))
-    max_line_h = max(32, int(h * 0.032))
-
-    for cnt in contours:
-        x, y, cw, ch = cv2.boundingRect(cnt)
-        if cw > min_line_w and ch < max_line_h and (cw / float(ch)) > 3.2:
-            char_mask[y:y + ch, x:x + cw] = 0
-            detected_text_boxes.append((x, y, x + cw, y + ch))
-
-    cleaned = cv2.bitwise_or(graphic_mask, char_mask)
-    return cleaned, detected_text_boxes
+    return prose_boxes
 
 
 def box_intersects_any(box, blockers):
@@ -547,13 +661,29 @@ def box_intersects_any(box, blockers):
     return False
 
 
-def merge_figure_boxes(boxes, prose_boxes, caption_items, img_w, img_h):
+def match_caption(box, caption_items, img_w, img_h):
+    x1, y1, x2, y2 = box
+    best_label = None
+    best_dist = int(img_h * 0.075)
+
+    for cap in caption_items:
+        cx1, cy1, cx2, cy2 = cap["bbox"]
+        vert_dist = cy1 - y2
+        if -12 <= vert_dist <= best_dist:
+            horiz_overlap = min(x2 + int(img_w * 0.06), cx2) - max(x1 - int(img_w * 0.06), cx1)
+            if horiz_overlap > 0:
+                best_dist = vert_dist
+                best_label = cap["text"]
+    return best_label
+
+
+def merge_figure_boxes(boxes, all_prose, caption_items, img_w, img_h):
     if not boxes:
         return []
 
     merged = list(boxes)
-    max_gap_x = int(img_w * 0.045)
-    max_gap_y = int(img_h * 0.022)
+    max_gap_x = int(img_w * 0.14)
+    max_gap_y = int(img_h * 0.08)
 
     changed = True
     while changed:
@@ -574,8 +704,8 @@ def merge_figure_boxes(boxes, prose_boxes, caption_items, img_w, img_h):
 
                 gap_x = max(0, max(ax1, bx1) - min(ax2, bx2))
                 gap_y = max(0, max(ay1, by1) - min(ay2, by2))
-                same_row = min(ay2, by2) - max(ay1, by1) > -max_gap_y
-                same_col = min(ax2, bx2) - max(ax1, bx1) > -max_gap_x
+                same_row = min(ay2, by2) - max(ay1, by1) > -int(img_h * 0.035)
+                same_col = min(ax2, bx2) - max(ax1, bx1) > -int(img_w * 0.04)
 
                 should_merge = (
                     (gap_x <= max_gap_x and same_row and gap_y <= max_gap_y)
@@ -583,15 +713,22 @@ def merge_figure_boxes(boxes, prose_boxes, caption_items, img_w, img_h):
                 )
 
                 if should_merge:
-                    candidate = (min(ax1, bx1), min(ay1, by1), max(ax2, bx2), max(ay2, by2))
-                    if (candidate[2] - candidate[0]) < img_w * 0.85 and not box_intersects_any(candidate, prose_boxes):
-                        ax1, ay1, ax2, ay2 = candidate
+                    cand = (min(ax1, bx1), min(ay1, by1), max(ax2, bx2), max(ay2, by2))
+                    cand_area = (cand[2] - cand[0]) * (cand[3] - cand[1])
+                    if (
+                        (cand[2] - cand[0]) < img_w * 0.90
+                        and (cand[3] - cand[1]) < img_h * 0.72
+                        and cand_area < img_w * img_h * 0.65
+                        and not box_intersects_any(cand, all_prose)
+                    ):
+                        ax1, ay1, ax2, ay2 = cand
                         used[j] = True
                         changed = True
 
             new_list.append((ax1, ay1, ax2, ay2))
         merged = new_list
 
+    # Caption-guided merge for separated halves above the same Figure caption
     if caption_items and len(merged) > 1:
         cap_groups = {}
         ungrouped = []
@@ -607,7 +744,7 @@ def merge_figure_boxes(boxes, prose_boxes, caption_items, img_w, img_h):
                     cap_cx = (cx1 + cx2) / 2.0
                     if (x1 - int(img_w * 0.12)) <= cap_cx <= (x2 + int(img_w * 0.12)):
                         between_box = (min(x1, cx1), y2, max(x2, cx2), cy1)
-                        non_cap_prose = [p for p in prose_boxes if p != cap["bbox"]]
+                        non_cap_prose = [p for p in all_prose if p != cap["bbox"]]
                         if not box_intersects_any(between_box, non_cap_prose):
                             best_dist = vert_dist
                             matched_cap = c_idx
@@ -630,97 +767,135 @@ def merge_figure_boxes(boxes, prose_boxes, caption_items, img_w, img_h):
     return merged
 
 
-def match_caption(box, caption_items, img_w, img_h):
-    x1, y1, x2, y2 = box
-    best_label = None
-    best_dist = int(img_h * 0.075)
-
-    for cap in caption_items:
-        cx1, cy1, cx2, cy2 = cap["bbox"]
-        vert_dist = cy1 - y2
-        if -12 <= vert_dist <= best_dist:
-            horiz_overlap = min(x2 + int(img_w * 0.06), cx2) - max(x1 - int(img_w * 0.06), cx1)
-            if horiz_overlap > 0:
-                best_dist = vert_dist
-                best_label = cap["text"]
-    return best_label
-
-
-def detect_figure_boxes(gray, prose_boxes=None, caption_items=None):
-    """Detects figure bounding boxes and matched captions from a grayscale page."""
-    h, w = gray.shape[:2]
-    ink = build_ink_mask(gray)
+def detect_figure_boxes(bgr, prose_boxes=None, caption_items=None):
+    """Detects clean diagram boxes on a ~1000px-wide BGR page image."""
+    h, w = bgr.shape[:2]
+    ink = build_ink_and_chrome_masks(bgr)
 
     prose_boxes = list(prose_boxes or [])
     caption_items = list(caption_items or [])
 
+    # 1. Erase known PDF prose boxes (when a text layer is present)
     working = ink.copy()
-    pad_erase = max(2, int(w * 0.002))
+    pad_e = max(2, int(w * 0.002))
     for px0, py0, px1, py1 in prose_boxes:
-        working[max(0, py0 - pad_erase):min(h, py1 + pad_erase), max(0, px0 - pad_erase):min(w, px1 + pad_erase)] = 0
+        working[max(0, py0 - pad_e):min(h, py1 + pad_e), max(0, px0 - pad_e):min(w, px1 + pad_e)] = 0
 
-    working, visual_text_boxes = suppress_visual_text_lines(working)
-    if np.count_nonzero(working) < 80:
+    # 2. Extract genuine graphic seeds (height > typical character height)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(working, connectivity=8)
+    char_max_h = max(16, int(h * 0.016))
+
+    seed_lut = np.zeros(n, dtype=np.uint8)
+    for lbl in range(1, n):
+        x, y, cw, ch, area = stats[lbl]
+        if area < 45:
+            continue
+        if (y + ch) < int(h * 0.055) or y > int(h * 0.955):
+            continue
+        if (cw > w * 0.70 and ch < 12) or (ch > h * 0.70 and cw < 12):
+            continue
+        if ch > char_max_h and (cw >= 10 or ch >= int(h * 0.025)):
+            seed_lut[lbl] = 255
+
+    seed_mask = seed_lut[labels]
+    if np.count_nonzero(seed_mask) < 80:
         return []
 
-    all_prose = prose_boxes + visual_text_boxes
+    # 3. Detect visual prose lines (essential for rasterized PDFs with no text layer)
+    visual_prose = detect_visual_prose_blocks(working, seed_mask)
+    all_prose = prose_boxes + visual_prose
 
-    kx = max(8, int(w * 0.016))
-    ky = max(6, int(h * 0.009))
-    grouped = cv2.dilate(working, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky)), iterations=1)
-    contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    non_prose_ink = working.copy()
+    for px0, py0, px1, py1 in all_prose:
+        non_prose_ink[max(0, py0 - pad_e):min(h, py1 + pad_e), max(0, px0 - pad_e):min(w, px1 + pad_e)] = 0
+
+    # 4. Cluster graphic seeds and reject display headings / QR codes early
+    kx = max(14, int(w * 0.024))
+    ky = max(10, int(h * 0.015))
+    seed_dil = cv2.dilate(seed_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky)))
+    cnts, _ = cv2.findContours(seed_dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     raw_boxes = []
-    min_raw_w = max(16, int(w * 0.018))
-    min_raw_h = max(16, int(h * 0.012))
-    for cnt in contours:
-        x, y, cw, ch = cv2.boundingRect(cnt)
-        if cw >= min_raw_w and ch >= min_raw_h:
-            raw_boxes.append((x, y, x + cw, y + ch))
+    min_raw_w = max(24, int(w * 0.025))
+    min_raw_h = max(24, int(h * 0.018))
+    for c in cnts:
+        x, y, cw, ch = cv2.boundingRect(c)
+        if cw < min_raw_w or ch < min_raw_h:
+            continue
+
+        roi_i = working[y:y + ch, x:x + cw]
+        if is_display_heading(roi_i, h, w) or is_qr_code(bgr[y:y + ch, x:x + cw]):
+            # Erase rejected headings/QR so label expansion never absorbs them
+            non_prose_ink[y:y + ch, x:x + cw] = 0
+            all_prose.append((x, y, x + cw, y + ch))
+            continue
+
+        raw_boxes.append((x, y, x + cw, y + ch))
 
     if not raw_boxes:
         return []
 
+    # 5. Merge multi-part diagrams without crossing prose lines
     merged_boxes = merge_figure_boxes(raw_boxes, all_prose, caption_items, w, h)
 
+    # 6. Expand core diagram boxes to include attached leader lines & nearby labels
+    lkx = max(14, int(w * 0.025))
+    lky = max(8, int(h * 0.010))
+    np_dil = cv2.dilate(non_prose_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (lkx, lky)))
+    np_cnts, _ = cv2.findContours(np_dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    label_blobs = [cv2.boundingRect(c) for c in np_cnts]
+
+    expanded = []
+    max_lbl_dx = int(w * 0.055)
+    max_lbl_dy = int(h * 0.028)
+    for (x1, y1, x2, y2) in merged_boxes:
+        ex1, ey1, ex2, ey2 = x1, y1, x2, y2
+        grew = True
+        iters = 0
+        while grew and iters < 4:
+            grew = False
+            iters += 1
+            for bx, by, bw, bh in label_blobs:
+                bx2, by2 = bx + bw, by + bh
+                if by2 < int(h * 0.055) or by > int(h * 0.955):
+                    continue
+                if bx >= ex1 and by >= ey1 and bx2 <= ex2 and by2 <= ey2:
+                    continue
+
+                gap_x = max(0, max(ex1, bx) - min(ex2, bx2))
+                gap_y = max(0, max(ey1, by) - min(ey2, by2))
+                horiz_adj = (gap_x <= max_lbl_dx) and (min(ey2, by2) - max(ey1, by) > -int(h * 0.012))
+                vert_adj = (gap_y <= max_lbl_dy) and (min(ex2, bx2) - max(ex1, bx) > -int(w * 0.015))
+                if horiz_adj or vert_adj:
+                    cand = (min(ex1, bx), min(ey1, by), max(ex2, bx2), max(ey2, by2))
+                    if (
+                        (cand[2] - cand[0]) < w * 0.92
+                        and (cand[3] - cand[1]) < h * 0.72
+                        and not box_intersects_any(cand, all_prose)
+                    ):
+                        ex1, ey1, ex2, ey2 = cand
+                        grew = True
+        expanded.append((ex1, ey1, ex2, ey2))
+
+    # 7. Tighten crops to exact ink, deduplicate, and sort in reading order
     min_w = max(35, int(w * 0.04))
     min_h = max(30, int(h * 0.025))
-    graphic_min_dim = max(18, int(w * 0.02))
-    graphic_min_area = max(35, int((w * h) * 0.00003))
     pad = max(6, int(w * 0.008))
 
     valid_entries = []
-    for box in merged_boxes:
+    for box in expanded:
         x1, y1, x2, y2 = box
         cw, ch = x2 - x1, y2 - y1
-        area_ratio = (cw * ch) / float(w * h)
-        aspect = cw / float(ch) if ch > 0 else 0
-
         if cw < min_w or ch < min_h:
             continue
-        if area_ratio > 0.65 or aspect > 8.5 or aspect < 0.12:
+        if (cw * ch) / float(w * h) > 0.65:
             continue
 
-        roi_work = working[y1:y2, x1:x2]
-        ink_ratio = np.count_nonzero(roi_work) / float(cw * ch)
-        if ink_ratio < 0.005 or ink_ratio > 0.75:
-            continue
-
-        caption = match_caption(box, caption_items, w, h)
-
-        if caption is None:
-            n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(roi_work, connectivity=8)
-            if n_cc <= 1:
-                continue
-            cc_w = cc_stats[1:, cv2.CC_STAT_WIDTH]
-            cc_h = cc_stats[1:, cv2.CC_STAT_HEIGHT]
-            cc_a = cc_stats[1:, cv2.CC_STAT_AREA]
-            if not np.any((np.maximum(cc_w, cc_h) >= graphic_min_dim) & (cc_a >= graphic_min_area)):
-                continue
-
-        ys, xs = np.where(roi_work > 0)
+        roi_np = non_prose_ink[y1:y2, x1:x2]
+        ys, xs = np.where(roi_np > 0)
         if len(xs) == 0:
             continue
+
         tx1 = x1 + int(xs.min())
         ty1 = y1 + int(ys.min())
         tx2 = x1 + int(xs.max()) + 1
@@ -737,21 +912,79 @@ def detect_figure_boxes(gray, prose_boxes=None, caption_items=None):
                     cy2 = max(ty2, py0 - 2)
 
         if cx2 > cx1 and cy2 > cy1:
+            caption = match_caption((cx1, cy1, cx2, cy2), caption_items, w, h)
             valid_entries.append({"bbox": (cx1, cy1, cx2, cy2), "caption": caption})
 
-    # Two-column reading order
+    # Deduplicate overlapping boxes
+    valid_entries.sort(
+        key=lambda r: (r["bbox"][2] - r["bbox"][0]) * (r["bbox"][3] - r["bbox"][1]),
+        reverse=True,
+    )
+    dedup = []
+    for r in valid_entries:
+        rx1, ry1, rx2, ry2 = r["bbox"]
+        rarea = max(1, (rx2 - rx1) * (ry2 - ry1))
+        dup = False
+        for k in dedup:
+            kx1, ky1, kx2, ky2 = k["bbox"]
+            ix = max(0, min(rx2, kx2) - max(rx1, kx1))
+            iy = max(0, min(ry2, ky2) - max(ry1, ky1))
+            if (ix * iy) / float(rarea) > 0.5:
+                dup = True
+                break
+        if not dup:
+            dedup.append(r)
+
     mid_x = w * 0.5
-    left_side = [e for e in valid_entries if (e["bbox"][0] + e["bbox"][2]) / 2.0 < mid_x]
-    right_side = [e for e in valid_entries if (e["bbox"][0] + e["bbox"][2]) / 2.0 >= mid_x]
+    left_side = [e for e in dedup if (e["bbox"][0] + e["bbox"][2]) / 2.0 < mid_x]
+    right_side = [e for e in dedup if (e["bbox"][0] + e["bbox"][2]) / 2.0 >= mid_x]
 
     if left_side and right_side:
         left_side.sort(key=lambda e: e["bbox"][1])
         right_side.sort(key=lambda e: e["bbox"][1])
-        valid_entries = left_side + right_side
+        dedup = left_side + right_side
     else:
-        valid_entries.sort(key=lambda e: (e["bbox"][1], e["bbox"][0]))
+        dedup.sort(key=lambda e: (e["bbox"][1], e["bbox"][0]))
 
-    return valid_entries
+    return dedup
+
+
+def filter_repeating_chrome(page_scans):
+    """
+    For multi-page PDFs (4+ pages), drops small margin/corner icons that repeat
+    at the exact same normalized page coordinates across >= 25% of pages.
+    """
+    num_pages = len(page_scans)
+    if num_pages < 4:
+        return
+
+    min_repeats = max(3, int(num_pages * 0.25))
+    slot_pages = {}
+
+    def slot_key(fig, dw, dh):
+        x1, y1, x2, y2 = fig["bbox"]
+        nx1, ny1, nx2, ny2 = x1 / float(dw), y1 / float(dh), x2 / float(dw), y2 / float(dh)
+        area = (nx2 - nx1) * (ny2 - ny1)
+        in_margin = (ny1 < 0.14 or ny2 > 0.88 or nx1 < 0.16 or nx2 > 0.84)
+        if area > 0.045 or not in_margin:
+            return None
+        return (int(round(nx1 * 40)), int(round(ny1 * 40)), int(round(nx2 * 40)), int(round(ny2 * 40)))
+
+    for scan in page_scans:
+        for fig in scan["figs"]:
+            k = slot_key(fig, scan["dw"], scan["dh"])
+            if k is not None:
+                slot_pages.setdefault(k, set()).add(scan["page_num"])
+
+    chrome_slots = {k for k, pages in slot_pages.items() if len(pages) >= min_repeats}
+    if not chrome_slots:
+        return
+
+    for scan in page_scans:
+        scan["figs"] = [
+            f for f in scan["figs"]
+            if slot_key(f, scan["dw"], scan["dh"]) not in chrome_slots
+        ]
 
 
 def sanitize_filename(name):
@@ -783,7 +1016,7 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
 
     try:
         start_ts = time.time()
-        update_job(job_id, status="processing", started_at=start_ts)
+        update_job(job_id, status="processing", phase="Scanning pages", started_at=start_ts)
 
         if output_mode == "zip":
             zip_file = zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED)
@@ -799,26 +1032,59 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
 
             update_job(job_id, total_pages=total_target, processed_pages=0)
 
-            for done_idx, page_num in enumerate(target_pages):
-                update_job(job_id, current_page=page_num + 1)
+            # Pass 1: Fast width-normalized detection across all target pages
+            page_scans = []
+            running_found = 0
+            for idx_p, page_num in enumerate(target_pages):
+                update_job(job_id, current_page=page_num + 1, phase="Scanning pages")
                 page = doc[page_num]
+                rect = page.rect
+                scale = max(1.0, min(4.0, DETECT_TARGET_WIDTH / max(rect.width, 1.0)))
 
-                # Pass 1: Fast grayscale render for detection
-                detect_pix = page.get_pixmap(dpi=DETECT_DPI, colorspace=fitz.csGRAY, alpha=False)
+                detect_pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                 dw, dh = detect_pix.width, detect_pix.height
-                gray = np.frombuffer(detect_pix.samples, dtype=np.uint8).reshape(dh, detect_pix.stride)[:, :dw]
+                rgb = (
+                    np.frombuffer(detect_pix.samples, dtype=np.uint8)
+                    .reshape(dh, detect_pix.stride)[:, :dw * 3]
+                    .reshape(dh, dw, 3)
+                )
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                del detect_pix, rgb
 
                 prose_boxes, caption_items = extract_pdf_text_regions(page, dw, dh)
-                detected = detect_figure_boxes(gray, prose_boxes, caption_items)
-                del detect_pix, gray
+                detected = detect_figure_boxes(bgr, prose_boxes, caption_items)
+                del bgr
 
-                # Pass 2: High-res colour render ONLY for detected figure clips
-                page_figures = []
+                page_scans.append({
+                    "page_num": page_num,
+                    "dw": dw,
+                    "dh": dh,
+                    "figs": detected,
+                })
+                running_found += len(detected)
+                update_job(job_id, processed_pages=idx_p + 1, figures_found=running_found)
+
+                if (idx_p + 1) % 10 == 0:
+                    gc.collect()
+
+            # Remove any small margin ornaments repeating across pages
+            filter_repeating_chrome(page_scans)
+
+            # Pass 2: High-res colour render ONLY for surviving figure clips
+            update_job(job_id, phase=f"Rendering at {crop_dpi} DPI", processed_pages=0)
+            total_figs = 0
+            for idx_p, scan in enumerate(page_scans):
+                page_num = scan["page_num"]
+                dw, dh = scan["dw"], scan["dh"]
+                update_job(job_id, current_page=page_num + 1)
+
+                page = doc[page_num]
                 rect = page.rect
                 px_to_pt_x = rect.width / float(dw)
                 px_to_pt_y = rect.height / float(dh)
+                page_figures = []
 
-                for idx, fig in enumerate(detected, start=1):
+                for idx, fig in enumerate(scan["figs"], start=1):
                     cx1, cy1, cx2, cy2 = fig["bbox"]
                     clip_rect = fitz.Rect(
                         rect.x0 + cx1 * px_to_pt_x,
@@ -867,28 +1133,27 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
 
                 total_figs += len(page_figures)
                 extracted_pages.append({"page": page_num + 1, "figures": page_figures})
-                update_job(job_id, processed_pages=done_idx + 1, figures_found=total_figs)
+                update_job(job_id, processed_pages=idx_p + 1, figures_found=total_figs)
 
-                if (done_idx + 1) % 10 == 0:
+                if (idx_p + 1) % 10 == 0:
                     gc.collect()
 
             doc.close()
 
         else:
-            update_job(job_id, total_pages=1, processed_pages=0, current_page=1)
+            update_job(job_id, total_pages=1, processed_pages=0, current_page=1, phase="Extracting")
             bgr = cv2.imread(temp_in_path)
             if bgr is None:
                 raise ValueError("Could not read the uploaded image.")
 
             orig_h, orig_w = bgr.shape[:2]
-            scale = min(1.0, 1000.0 / float(orig_w))
-            gray_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            detect_gray = (
-                cv2.resize(gray_full, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA)
-                if scale < 1.0 else gray_full
+            scale = min(1.0, float(DETECT_TARGET_WIDTH) / float(orig_w))
+            detect_bgr = (
+                cv2.resize(bgr, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA)
+                if scale < 1.0 else bgr
             )
 
-            detected = detect_figure_boxes(detect_gray)
+            detected = detect_figure_boxes(detect_bgr)
             page_figures = []
             inv_scale = 1.0 / scale
 
@@ -949,6 +1214,7 @@ def run_extraction_job(job_id, temp_in_path, ext, output_mode, page_range_str, c
         update_job(
             job_id,
             status="completed",
+            phase="Completed",
             finished_at=time.time(),
             out_path=out_path,
             mimetype=mime,
@@ -1021,6 +1287,7 @@ def api_extract():
         JOBS[job_id] = {
             "job_id": job_id,
             "status": "queued",
+            "phase": "Queued",
             "output_mode": output_mode,
             "total_pages": 0,
             "processed_pages": 0,
@@ -1075,6 +1342,7 @@ def api_job_status(job_id):
     return jsonify({
         "job_id": snap["job_id"],
         "status": snap["status"],
+        "phase": snap.get("phase", ""),
         "output_mode": snap["output_mode"],
         "total_pages": total,
         "processed_pages": done,
