@@ -1,5 +1,7 @@
 import io
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 import requests
@@ -20,6 +22,9 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
+_CREDS_LOCK = threading.Lock()
+_CREDS_CACHE = {}  # user_id -> Credentials
+
 
 def _get_google_client_config():
     client_id = (os.environ.get("GOOGLE_DRIVE_CLIENT_ID") or "").strip()
@@ -30,6 +35,11 @@ def _get_google_client_config():
             "(GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET)."
         )
     return client_id, client_secret
+
+
+def invalidate_cached_user_creds(user_id):
+    with _CREDS_LOCK:
+        _CREDS_CACHE.pop(str(user_id), None)
 
 
 def build_drive_auth_url(redirect_uri, state):
@@ -101,10 +111,17 @@ def exchange_and_store_drive_code(user_id, code, redirect_uri):
         drive_email=drive_email,
         drive_name=drive_name,
     )
+    invalidate_cached_user_creds(user_id)
 
 
-def _get_user_service(user_id):
-    token_record = get_user_drive_tokens(user_id)
+def _get_user_credentials(user_id):
+    uid = str(user_id)
+    with _CREDS_LOCK:
+        cached = _CREDS_CACHE.get(uid)
+        if cached is not None and cached.valid and not cached.expired:
+            return cached
+
+    token_record = get_user_drive_tokens(uid)
     if not token_record or not token_record.get("refresh_token"):
         raise PermissionError("Google Drive is not connected for your account.")
 
@@ -136,8 +153,15 @@ def _get_user_service(user_id):
             if creds.expiry
             else ""
         )
-        update_user_drive_access_token(user_id, creds.token, new_expiry_iso)
+        update_user_drive_access_token(uid, creds.token, new_expiry_iso)
 
+    with _CREDS_LOCK:
+        _CREDS_CACHE[uid] = creds
+    return creds
+
+
+def _get_user_service(user_id):
+    creds = _get_user_credentials(user_id)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
@@ -153,8 +177,9 @@ def create_job_folder(user_id, job_id):
     return folder["id"], folder.get("name") or folder_name
 
 
-def upload_png_bytes(user_id, folder_id, filename, png_bytes):
-    service = _get_user_service(user_id)
+def upload_png_bytes(user_id, folder_id, filename, png_bytes, creds=None):
+    active_creds = creds or _get_user_credentials(user_id)
+    service = build("drive", "v3", credentials=active_creds, cache_discovery=False)
     media = MediaIoBaseUpload(io.BytesIO(png_bytes), mimetype="image/png", resumable=False)
     metadata = {
         "name": filename,
@@ -162,10 +187,37 @@ def upload_png_bytes(user_id, folder_id, filename, png_bytes):
     }
     created = (
         service.files()
-        .create(body=metadata, media_body=media, fields="id, name, size")
+        .create(body=metadata, media_body=media, fields="id")
         .execute()
     )
     return created["id"]
+
+
+def upload_figures_parallel(user_id, folder_id, figures):
+    """Uploads all cropped figures for a page concurrently to Google Drive."""
+    if not figures:
+        return []
+    creds = _get_user_credentials(user_id)
+    if len(figures) == 1:
+        fid = upload_png_bytes(
+            user_id, folder_id, figures[0]["filename"], figures[0]["png_bytes"], creds=creds
+        )
+        return [fid]
+
+    workers = min(4, len(figures))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(
+                upload_png_bytes,
+                user_id,
+                folder_id,
+                fig["filename"],
+                fig["png_bytes"],
+                creds,
+            )
+            for fig in figures
+        ]
+        return [fut.result() for fut in futures]
 
 
 def download_file_bytes(user_id, file_id):
@@ -192,6 +244,7 @@ def delete_folder_permanently(user_id, folder_id):
 
 
 def revoke_and_disconnect_user_drive(user_id):
+    invalidate_cached_user_creds(user_id)
     token_record = get_user_drive_tokens(user_id)
     if token_record:
         tok = token_record.get("refresh_token") or token_record.get("access_token")

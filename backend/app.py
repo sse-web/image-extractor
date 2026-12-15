@@ -33,7 +33,7 @@ from drive_client import (
     build_drive_auth_url,
     exchange_and_store_drive_code,
     create_job_folder,
-    upload_png_bytes,
+    upload_figures_parallel,
     download_file_bytes,
     delete_folder_permanently,
     revoke_and_disconnect_user_drive,
@@ -510,7 +510,7 @@ def api_extract_page():
         return jsonify({"error": "Missing job_id. Call /api/jobs/start first."}), 400
 
     db = get_db()
-    job = db.extraction_jobs.find_one({"job_id": job_id, "user_id": user["id"]})
+    job = db.extraction_jobs.find_one({"job_id": job_id, "user_id": user["id"]}, {"drive_folder_id": 1})
     if not job:
         return jsonify({"error": "Job not found or already cleaned up."}), 404
 
@@ -547,13 +547,16 @@ def api_extract_page():
         response_figures = []
         file_records = []
 
-        for fig in result["figures"]:
-            drive_file_id = upload_png_bytes(user["id"], folder_id, fig["filename"], fig["png_bytes"])
+        figs = result["figures"]
+        drive_ids = upload_figures_parallel(user["id"], folder_id, figs)
+        now_utc = datetime.now(timezone.utc)
+
+        for fig, drive_file_id in zip(figs, drive_ids):
             file_records.append({
                 "drive_file_id": drive_file_id,
                 "filename": fig["filename"],
                 "page": page_number,
-                "uploaded_at": datetime.now(timezone.utc),
+                "uploaded_at": now_utc,
             })
             response_figures.append({
                 "figure_id": fig["figure_id"],

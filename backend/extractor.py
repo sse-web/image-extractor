@@ -7,10 +7,16 @@ import base64
 import cv2
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 
 GEMINI_MODEL_DEFAULT = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_DEFAULT = "gemini-3.5-flash,gemini-2.5-flash-lite"
 TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+
+# Reuse persistent HTTPS connections across pages to eliminate TLS handshake overhead
+_HTTP_SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
 
 EXTRACTION_PROMPT = """You are a high-precision academic textbook & question-paper extractor.
 Analyze the provided single page image and return ONLY a valid JSON object matching this exact schema:
@@ -62,14 +68,15 @@ def _parse_gemini_json(raw_text):
         raise
 
 
-def _prepare_vision_jpeg(bgr, max_width=1600):
+def _prepare_vision_jpeg(bgr, max_width=1280):
+    """Downscales vision copy to 1280px wide for fast inference while keeping full-res bgr for cropping."""
     h, w = bgr.shape[:2]
     if w > max_width:
         scale = max_width / float(w)
         resized = cv2.resize(bgr, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
     else:
         resized = bgr
-    ok, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    ok, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 82])
     if not ok:
         raise RuntimeError("Failed to encode page image for vision analysis.")
     return base64.b64encode(buf.tobytes()).decode("ascii")
@@ -129,20 +136,20 @@ def encode_png(bgr, enhance=True):
     if enhance:
         blur = cv2.GaussianBlur(img, (0, 0), sigmaX=1.0)
         img = cv2.addWeighted(img, 1.35, blur, -0.35, 0)
-    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 2])
     if not ok:
         raise RuntimeError("Failed to encode cropped figure PNG.")
     return buf.tobytes()
 
 
-def encode_preview_thumb(bgr, max_width=420):
+def encode_preview_thumb(bgr, max_width=380):
     h, w = bgr.shape[:2]
     if w > max_width:
         scale = max_width / float(w)
         thumb = cv2.resize(bgr, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
     else:
         thumb = bgr
-    ok, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 78])
+    ok, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 75])
     if not ok:
         return ""
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
@@ -154,7 +161,6 @@ def sanitize_filename(name):
 
 
 def _get_candidate_models():
-    """Returns deduplicated ordered list of primary + fallback Gemini models."""
     primary_raw = (os.environ.get("GEMINI_MODEL") or GEMINI_MODEL_DEFAULT).strip() or GEMINI_MODEL_DEFAULT
     fallbacks_raw = os.environ.get("GEMINI_FALLBACK_MODELS", GEMINI_FALLBACK_DEFAULT)
 
@@ -166,30 +172,44 @@ def _get_candidate_models():
     return models
 
 
-def _call_gemini_with_retry(api_key, payload, max_retries_per_model=3):
-    """
-    Calls Gemini Vision with exponential backoff + jitter on transient 503/429/5xx
-    spikes and automatically fails over to fallback models if overload persists.
-    """
+def _build_generation_config_for_model(model):
+    """Configures lowest-latency thinking & media resolution per Gemini model generation."""
+    cfg = {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+        "mediaResolution": "MEDIUM",
+    }
+    lower = model.lower()
+    if lower.startswith("gemini-3"):
+        cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+    elif lower.startswith("gemini-2.5"):
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    return cfg
+
+
+def _call_gemini_with_retry(api_key, contents, max_retries_per_model=2):
     models = _get_candidate_models()
     last_error = "Gemini Vision request failed."
 
     for model_idx, model in enumerate(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        payload = {
+            "contents": contents,
+            "generationConfig": _build_generation_config_for_model(model),
+        }
 
         for attempt in range(max_retries_per_model):
             try:
-                resp = requests.post(
+                resp = _HTTP_SESSION.post(
                     url,
                     params={"key": api_key},
                     json=payload,
-                    timeout=90,
+                    timeout=75,
                 )
             except requests.RequestException as exc:
                 last_error = f"Network timeout/error calling {model}: {exc}"
                 if attempt < max_retries_per_model - 1:
-                    delay = (1.5 * (2 ** attempt)) + random.uniform(0.2, 0.8)
-                    time.sleep(delay)
+                    time.sleep(0.8 * (2 ** attempt) + random.uniform(0.1, 0.4))
                     continue
                 break
 
@@ -198,24 +218,20 @@ def _call_gemini_with_retry(api_key, payload, max_retries_per_model=3):
 
             last_error = f"Gemini Vision API error ({resp.status_code}) on {model}: {resp.text[:350]}"
 
-            # If a model name is deprecated/not found (404), jump immediately to fallback model
             if resp.status_code == 404 and model_idx < len(models) - 1:
                 break
 
-            # Retry transient overload (503 UNAVAILABLE), rate limits (429), and 5xx errors
             if resp.status_code in TRANSIENT_STATUS_CODES:
                 if attempt < max_retries_per_model - 1:
                     retry_after = resp.headers.get("Retry-After")
                     if retry_after and retry_after.isdigit():
-                        delay = min(15.0, max(1.0, float(retry_after)))
+                        delay = min(8.0, max(0.8, float(retry_after)))
                     else:
-                        delay = (2.0 * (2 ** attempt)) + random.uniform(0.25, 1.0)
+                        delay = (0.8 * (2 ** attempt)) + random.uniform(0.15, 0.5)
                     time.sleep(delay)
                     continue
-                # Exhausted retries on current model -> try next fallback model if available
                 break
 
-            # Non-retryable client error (e.g. 400 invalid API key / bad payload)
             raise RuntimeError(last_error)
 
     raise RuntimeError(last_error)
@@ -233,27 +249,21 @@ def analyze_page_image(image_bytes, page_number, enhance=True):
 
     vision_b64 = _prepare_vision_jpeg(bgr)
 
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": EXTRACTION_PROMPT},
-                    {
-                        "inline_data": {
-                            "mime_type": "image/jpeg",
-                            "data": vision_b64,
-                        }
-                    },
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-        },
-    }
+    contents = [
+        {
+            "parts": [
+                {"text": EXTRACTION_PROMPT},
+                {
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": vision_b64,
+                    }
+                },
+            ]
+        }
+    ]
 
-    body = _call_gemini_with_retry(api_key, payload, max_retries_per_model=3)
+    body = _call_gemini_with_retry(api_key, contents, max_retries_per_model=2)
     candidates = body.get("candidates") or []
     if not candidates:
         raise RuntimeError("Vision model returned no candidates for this page.")
