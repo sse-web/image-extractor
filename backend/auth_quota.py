@@ -106,13 +106,20 @@ def is_unlimited_role(role):
 
 
 def create_oauth_state(frontend_origin):
+    """Creates signed OAuth state JWT along with PKCE S256 verifier/challenge."""
+    code_verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
     payload = {
         "typ": "oauth_state",
         "nonce": secrets.token_urlsafe(16),
         "next": frontend_origin,
+        "cv": code_verifier,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
     }
-    return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+    state_token = jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+    return state_token, code_challenge
 
 
 def verify_oauth_state(state_token):
@@ -169,7 +176,7 @@ def verify_session_token(token):
     }
 
 
-def exchange_sse_oauth_code(code, redirect_uri):
+def exchange_sse_oauth_code(code, redirect_uri, code_verifier=""):
     token_url = os.environ.get("SSE_OAUTH_TOKEN_URL")
     userinfo_url = os.environ.get("SSE_OAUTH_USERINFO_URL")
     client_id = os.environ.get("SSE_OAUTH_CLIENT_ID")
@@ -178,15 +185,19 @@ def exchange_sse_oauth_code(code, redirect_uri):
     if not all([token_url, userinfo_url, client_id, client_secret]):
         raise RuntimeError("SSE OAuth environment variables are incomplete.")
 
+    token_data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    if code_verifier:
+        token_data["code_verifier"] = code_verifier
+
     token_resp = requests.post(
         token_url,
-        data={
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-            "client_id": client_id,
-            "client_secret": client_secret,
-        },
+        data=token_data,
         headers={"Accept": "application/json"},
         timeout=20,
     )

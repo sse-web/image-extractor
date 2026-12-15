@@ -62,33 +62,44 @@ def add_cors_headers(response):
     return response
 
 
+@app.route("/", methods=["GET"])
+def root():
+    return jsonify({
+        "status": "ok",
+        "service": "sse-doc-extractor-api",
+        "health": "/api/health",
+    })
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "sse-doc-extractor-api"})
 
 
 # ==============================================================================
-# SSE ACCOUNTS OAUTH 2.0 ROUTES (USER LOGIN)
+# SSE ACCOUNTS OAUTH 2.0 ROUTES (USER LOGIN WITH PKCE S256)
 # ==============================================================================
 @app.route("/auth/login", methods=["GET"])
 def auth_login():
-    authorize_url = os.environ.get("SSE_OAUTH_AUTHORIZE_URL")
-    client_id = os.environ.get("SSE_OAUTH_CLIENT_ID")
+    authorize_url = (os.environ.get("SSE_OAUTH_AUTHORIZE_URL") or "").strip()
+    client_id = (os.environ.get("SSE_OAUTH_CLIENT_ID") or "").strip()
     backend_public = _get_backend_public_url()
-    scopes = os.environ.get("SSE_OAUTH_SCOPES", "openid profile email")
-    frontend_url = request.args.get("next") or _get_allowed_origin()
+    scopes = (os.environ.get("SSE_OAUTH_SCOPES") or "openid profile email").strip()
+    frontend_url = (request.args.get("next") or _get_allowed_origin()).rstrip("/")
 
     if not authorize_url or not client_id:
         return jsonify({"error": "SSE OAuth is not configured on the server."}), 500
 
     redirect_uri = f"{backend_public}/auth/callback"
-    state = create_oauth_state(frontend_url.rstrip("/"))
+    state, code_challenge = create_oauth_state(frontend_url)
     params = urlencode({
         "response_type": "code",
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "scope": scopes,
         "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
     })
     return redirect(f"{authorize_url}?{params}")
 
@@ -96,22 +107,26 @@ def auth_login():
 @app.route("/auth/callback", methods=["GET"])
 def auth_callback():
     error = request.args.get("error")
+    error_desc = request.args.get("error_description")
     code = request.args.get("code")
     state = request.args.get("state")
 
     fallback_frontend = _get_allowed_origin()
     if error:
-        return redirect(f"{fallback_frontend}/auth/callback#error={urlencode({'m': error})[2:]}")
+        full_err = f"{error}: {error_desc}" if error_desc else error
+        err_qs = urlencode({"error": full_err})
+        return redirect(f"{fallback_frontend}/auth/callback#{err_qs}")
 
     if not code or not state:
         return redirect(f"{fallback_frontend}/auth/callback#error=missing_code_or_state")
 
     try:
         state_data = verify_oauth_state(state)
-        frontend_url = state_data.get("next") or fallback_frontend
+        frontend_url = (state_data.get("next") or fallback_frontend).rstrip("/")
+        code_verifier = state_data.get("cv") or ""
         redirect_uri = f"{_get_backend_public_url()}/auth/callback"
 
-        user = exchange_sse_oauth_code(code, redirect_uri)
+        user = exchange_sse_oauth_code(code, redirect_uri, code_verifier=code_verifier)
         session_jwt = create_session_token(user)
         return redirect(f"{frontend_url}/auth/callback#token={session_jwt}")
     except Exception as exc:
@@ -172,7 +187,6 @@ def api_drive_disconnect():
     user = g.user
     db = get_db()
 
-    # Clean up any open temporary job folders in this user's Drive before revoking access
     open_jobs = list(db.extraction_jobs.find({"user_id": user["id"]}))
     for job in open_jobs:
         try:
@@ -316,7 +330,6 @@ def api_extract_page():
     enhance_raw = (request.form.get("enhance") or "1").lower()
     enhance = enhance_raw in ("1", "true", "yes", "on")
 
-    # Read strictly into RAM — never saved to disk
     page_bytes = file.read()
     if not page_bytes:
         return jsonify({"error": "Uploaded page image is empty."}), 400
