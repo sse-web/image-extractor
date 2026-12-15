@@ -1,9 +1,11 @@
 import os
 import gc
+import time
 import uuid
 import threading
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
+import requests
 from dotenv import load_dotenv
 from flask import Flask, request, jsonify, redirect, Response, g
 
@@ -11,6 +13,9 @@ load_dotenv()
 
 from auth_quota import (
     get_db,
+    get_accounts_base_url,
+    get_oauth_endpoints,
+    get_sse_client_credentials,
     create_oauth_state,
     verify_oauth_state,
     create_drive_oauth_state,
@@ -38,15 +43,38 @@ from extractor import analyze_page_image
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # Single-page image limit (25 MB)
 
-JOB_TTL_MINUTES = int(os.environ.get("JOB_TTL_MINUTES", "30"))
+JOB_TTL_MINUTES = int((os.environ.get("JOB_TTL_MINUTES") or "30").strip())
+
+# Duplicate-callback & mobile prefetch deduplication (ported from SSE APK)
+_OAUTH_LOCK = threading.Lock()
+_OAUTH_COMPLETED = {}  # code -> {"jwt": str, "redirect_to": str, "expires_at": float}
+_OAUTH_INFLIGHT = {}   # code -> threading.Event
 
 
 def _get_allowed_origin():
-    return os.environ.get("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    return (os.environ.get("FRONTEND_URL") or "http://localhost:3000").strip().rstrip("/")
 
 
 def _get_backend_public_url():
-    return os.environ.get("BACKEND_PUBLIC_URL", request.url_root.rstrip("/")).rstrip("/")
+    raw = (os.environ.get("BACKEND_PUBLIC_URL") or "").strip().rstrip("/")
+    if raw:
+        return raw
+    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "https").split(",")[0].strip()
+    if fwd_host:
+        return f"{fwd_proto}://{fwd_host}".rstrip("/")
+    return request.url_root.rstrip("/")
+
+
+def _sanitize_next_path(raw):
+    if not raw:
+        return "/"
+    val = str(raw).strip()
+    if not val.startswith("/") or val.startswith("//"):
+        return "/"
+    if "\\" in val or val.startswith("/auth"):
+        return "/"
+    return val
 
 
 @app.after_request
@@ -65,33 +93,52 @@ def add_cors_headers(response):
 @app.route("/", methods=["GET"])
 def root():
     return jsonify({
+        "ok": True,
         "status": "ok",
-        "service": "sse-doc-extractor-api",
+        "service": "SSE Doc Extractor API",
         "health": "/api/health",
     })
 
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "sse-doc-extractor-api"})
+    db_state = "unknown"
+    try:
+        get_db().command("ping")
+        db_state = "connected"
+    except Exception as exc:
+        db_state = f"error: {exc}"
+    return jsonify({
+        "ok": True,
+        "status": "ok",
+        "service": "SSE Doc Extractor API",
+        "db": db_state,
+    })
 
 
 # ==============================================================================
-# SSE ACCOUNTS OAUTH 2.0 ROUTES (USER LOGIN WITH PKCE S256)
+# SSE ACCOUNTS OAUTH 2.1 + PKCE ROUTES (PORTED FROM SSE APK)
 # ==============================================================================
 @app.route("/auth/login", methods=["GET"])
 def auth_login():
-    authorize_url = (os.environ.get("SSE_OAUTH_AUTHORIZE_URL") or "").strip()
-    client_id = (os.environ.get("SSE_OAUTH_CLIENT_ID") or "").strip()
+    authorize_url, _, _ = get_oauth_endpoints()
+    client_id, _ = get_sse_client_credentials()
     backend_public = _get_backend_public_url()
-    scopes = (os.environ.get("SSE_OAUTH_SCOPES") or "openid profile email").strip()
-    frontend_url = (request.args.get("next") or _get_allowed_origin()).rstrip("/")
+    frontend_origin = (request.args.get("origin") or _get_allowed_origin()).strip().rstrip("/")
+    next_path = _sanitize_next_path(request.args.get("next"))
 
-    if not authorize_url or not client_id:
-        return jsonify({"error": "SSE OAuth is not configured on the server."}), 500
+    if not client_id:
+        err = urlencode({"error": "SSE_CLIENT_ID is not configured on the backend."})
+        return redirect(f"{frontend_origin}/sign-in?{err}")
+
+    scopes = (
+        os.environ.get("SSE_OAUTH_SCOPES")
+        or "openid profile email offline_access sse:roles"
+    ).strip()
 
     redirect_uri = f"{backend_public}/auth/callback"
-    state, code_challenge = create_oauth_state(frontend_url)
+    state, code_challenge = create_oauth_state(frontend_origin, next_path=next_path)
+
     params = urlencode({
         "response_type": "code",
         "client_id": client_id,
@@ -101,37 +148,189 @@ def auth_login():
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
     })
-    return redirect(f"{authorize_url}?{params}")
+    resp = redirect(f"{authorize_url}?{params}")
+    resp.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0"
+    return resp
 
 
 @app.route("/auth/callback", methods=["GET"])
 def auth_callback():
     error = request.args.get("error")
     error_desc = request.args.get("error_description")
-    code = request.args.get("code")
-    state = request.args.get("state")
+    code = (request.args.get("code") or "").strip()
+    state = (request.args.get("state") or "").strip()
 
     fallback_frontend = _get_allowed_origin()
+
+    def fail_redirect(origin, msg):
+        qs = urlencode({"error": msg})
+        r = redirect(f"{origin}/sign-in?{qs}")
+        r.headers["Cache-Control"] = "private, no-store"
+        return r
+
     if error:
-        full_err = f"{error}: {error_desc}" if error_desc else error
-        err_qs = urlencode({"error": full_err})
-        return redirect(f"{fallback_frontend}/auth/callback#{err_qs}")
+        full_err = error_desc or f"SSE Accounts sign-in cancelled ({error})."
+        return fail_redirect(fallback_frontend, full_err)
 
     if not code or not state:
-        return redirect(f"{fallback_frontend}/auth/callback#error=missing_code_or_state")
+        return fail_redirect(fallback_frontend, "Sign-in session expired or missing code. Please try again.")
+
+    # Check duplicate/prefetched callback cache first
+    now = time.time()
+    wait_event = None
+    is_owner = False
+
+    with _OAUTH_LOCK:
+        expired_keys = [k for k, v in _OAUTH_COMPLETED.items() if v["expires_at"] <= now]
+        for k in expired_keys:
+            _OAUTH_COMPLETED.pop(k, None)
+
+        cached = _OAUTH_COMPLETED.get(code)
+        if cached and cached["expires_at"] > now:
+            r = redirect(cached["redirect_to"])
+            r.headers["Cache-Control"] = "private, no-store"
+            return r
+
+        if code in _OAUTH_INFLIGHT:
+            wait_event = _OAUTH_INFLIGHT[code]
+        else:
+            wait_event = threading.Event()
+            _OAUTH_INFLIGHT[code] = wait_event
+            is_owner = True
+
+    if not is_owner and wait_event is not None:
+        wait_event.wait(timeout=20)
+        with _OAUTH_LOCK:
+            cached = _OAUTH_COMPLETED.get(code)
+            if cached:
+                r = redirect(cached["redirect_to"])
+                r.headers["Cache-Control"] = "private, no-store"
+                return r
+        return fail_redirect(fallback_frontend, "Duplicate callback timed out. Please try signing in again.")
 
     try:
         state_data = verify_oauth_state(state)
-        frontend_url = (state_data.get("next") or fallback_frontend).rstrip("/")
+        frontend_origin = (state_data.get("origin") or fallback_frontend).rstrip("/")
+        next_path = _sanitize_next_path(state_data.get("next"))
         code_verifier = state_data.get("cv") or ""
         redirect_uri = f"{_get_backend_public_url()}/auth/callback"
 
         user = exchange_sse_oauth_code(code, redirect_uri, code_verifier=code_verifier)
         session_jwt = create_session_token(user)
-        return redirect(f"{frontend_url}/auth/callback#token={session_jwt}")
+        target_url = f"{frontend_origin}/auth/callback#token={session_jwt}&next={urlencode({'n': next_path})[2:]}"
+
+        with _OAUTH_LOCK:
+            _OAUTH_COMPLETED[code] = {
+                "jwt": session_jwt,
+                "redirect_to": target_url,
+                "expires_at": time.time() + 90.0,
+            }
+
+        r = redirect(target_url)
+        r.headers["Cache-Control"] = "private, no-store"
+        return r
     except Exception as exc:
-        err_qs = urlencode({"error": str(exc)})
-        return redirect(f"{fallback_frontend}/auth/callback#{err_qs}")
+        origin = fallback_frontend
+        try:
+            sd = verify_oauth_state(state)
+            origin = (sd.get("origin") or fallback_frontend).rstrip("/")
+        except Exception:
+            pass
+        return fail_redirect(origin, str(exc))
+    finally:
+        with _OAUTH_LOCK:
+            ev = _OAUTH_INFLIGHT.pop(code, None)
+            if ev:
+                ev.set()
+
+
+# ==============================================================================
+# SSE ECOSYSTEM APP LAUNCHER PROXY (MATCHES SSE APK)
+# ==============================================================================
+FALLBACK_LAUNCHER_APPS = [
+    {
+        "id": "sse-accounts",
+        "name": "SSE Accounts",
+        "href": "https://sse-account.vercel.app",
+        "domain": "sse-account.vercel.app",
+        "badge": "SSO",
+        "accent": "#10b981",
+        "icon": None,
+        "iconSvg": None,
+    },
+    {
+        "id": "sse-apk",
+        "name": "SSE APK",
+        "href": "https://sse-apk.vercel.app",
+        "domain": "sse-apk.vercel.app",
+        "badge": "Apps",
+        "accent": "#10b981",
+        "icon": None,
+        "iconSvg": None,
+    },
+    {
+        "id": "sse-gitbox",
+        "name": "SSE GitBox",
+        "href": "https://sse-gitbox.vercel.app",
+        "domain": "sse-gitbox.vercel.app",
+        "badge": "GitHub",
+        "accent": "#3b82f6",
+        "icon": None,
+        "iconSvg": None,
+    },
+    {
+        "id": "sse-kanban",
+        "name": "SSE Kanban",
+        "href": "https://sse-kanban.vercel.app",
+        "domain": "sse-kanban.vercel.app",
+        "badge": "Boards",
+        "accent": "#00a76f",
+        "icon": None,
+        "iconSvg": None,
+    },
+]
+
+
+@app.route("/api/launcher-apps", methods=["GET"])
+def api_launcher_apps():
+    accounts_url = get_accounts_base_url()
+    try:
+        res = requests.get(
+            f"{accounts_url}/api/apps",
+            headers={"Accept": "application/json"},
+            timeout=5,
+        )
+        if res.ok:
+            j = res.json()
+            raw_list = j.get("launcherApps") or j.get("apps") or []
+            apps = []
+            for a in raw_list[:9]:
+                href = a.get("href")
+                if isinstance(href, str) and href.startswith(("http://", "https://")):
+                    apps.append({
+                        "id": str(a.get("slug") or a.get("id") or a.get("name") or "app"),
+                        "name": str(a.get("name") or "SSE App"),
+                        "href": href,
+                        "domain": str(a.get("domain") or ""),
+                        "badge": str(a.get("badge") or "SSE App"),
+                        "accent": str(a.get("accent") or "#10b981"),
+                        "icon": a.get("icon") if isinstance(a.get("icon"), str) else None,
+                        "iconSvg": a.get("iconSvg") if isinstance(a.get("iconSvg"), str) else None,
+                    })
+            if apps:
+                return jsonify({
+                    "apps": apps,
+                    "accountsUrl": accounts_url,
+                    "directoryUrl": f"{accounts_url}/apps",
+                })
+    except Exception:
+        pass
+
+    return jsonify({
+        "apps": FALLBACK_LAUNCHER_APPS,
+        "accountsUrl": accounts_url,
+        "directoryUrl": f"{accounts_url}/apps",
+    })
 
 
 # ==============================================================================
@@ -171,7 +370,7 @@ def auth_google_drive_callback():
     try:
         state_data = verify_drive_oauth_state(state)
         user_id = state_data["sub"]
-        frontend_url = (state_data.get("next") or fallback_frontend).rstrip("/")
+        frontend_url = (state_data.get("origin") or fallback_frontend).rstrip("/")
         redirect_uri = f"{_get_backend_public_url()}/auth/google-drive/callback"
 
         exchange_and_store_drive_code(user_id, code, redirect_uri)
@@ -205,12 +404,14 @@ def api_drive_disconnect():
 @require_auth
 def api_me():
     user = g.user
-    quota = get_quota_status(user["id"], user["role"])
+    quota = get_quota_status(user["id"], user["role"], is_admin=user.get("isAdmin", False))
     drive = get_user_drive_status(user["id"])
     return jsonify({
+        "authenticated": True,
         "user": user,
         "quota": quota,
         "drive": drive,
+        "accountsUrl": get_accounts_base_url(),
     })
 
 
@@ -257,7 +458,9 @@ def api_jobs_start():
     payload = request.get_json(silent=True) or {}
     planned_pages = int(payload.get("total_pages") or 1)
 
-    allowed, quota = check_can_consume_pages(user["id"], user["role"], requested_pages=1)
+    allowed, quota = check_can_consume_pages(
+        user["id"], user["role"], is_admin=user.get("isAdmin", False), requested_pages=1
+    )
     if not allowed:
         return jsonify({
             "error": "Daily limit reached (100 pages/day). Resets at midnight IST.",
@@ -311,7 +514,9 @@ def api_extract_page():
     if not job:
         return jsonify({"error": "Job not found or already cleaned up."}), 404
 
-    allowed, quota = check_can_consume_pages(user["id"], user["role"], requested_pages=1)
+    allowed, quota = check_can_consume_pages(
+        user["id"], user["role"], is_admin=user.get("isAdmin", False), requested_pages=1
+    )
     if not allowed:
         return jsonify({
             "error": "Daily limit reached (100 pages/day). Resets at midnight IST.",
@@ -360,7 +565,9 @@ def api_extract_page():
             })
 
         increment_daily_usage(user["id"], pages=1)
-        updated_quota = get_quota_status(user["id"], user["role"])
+        updated_quota = get_quota_status(
+            user["id"], user["role"], is_admin=user.get("isAdmin", False)
+        )
 
         update_ops = {"$set": {"updated_at": datetime.now(timezone.utc)}}
         if file_records:

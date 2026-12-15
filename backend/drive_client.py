@@ -15,7 +15,6 @@ from auth_quota import (
     delete_user_drive_tokens,
 )
 
-# Non-sensitive per-file scope: app can ONLY access folders/files it creates itself
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -23,8 +22,8 @@ GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
 
 def _get_google_client_config():
-    client_id = os.environ.get("GOOGLE_DRIVE_CLIENT_ID")
-    client_secret = os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET")
+    client_id = (os.environ.get("GOOGLE_DRIVE_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET") or "").strip()
     if not client_id or not client_secret:
         raise RuntimeError(
             "Google Drive OAuth client credentials are not configured on the server "
@@ -75,7 +74,6 @@ def exchange_and_store_drive_code(user_id, code, redirect_uri):
     expiry_dt = datetime.now(timezone.utc) + timedelta(seconds=max(60, expires_in - 60))
     expiry_iso = expiry_dt.isoformat()
 
-    # Fetch connected Google Drive owner email/displayName using the newly issued token
     drive_email = ""
     drive_name = "Google Drive"
     try:

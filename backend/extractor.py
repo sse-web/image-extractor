@@ -59,7 +59,6 @@ def _parse_gemini_json(raw_text):
 
 
 def _prepare_vision_jpeg(bgr, max_width=1600):
-    """Creates a clean JPEG copy for Gemini Vision without altering the high-res crop source."""
     h, w = bgr.shape[:2]
     if w > max_width:
         scale = max_width / float(w)
@@ -73,10 +72,6 @@ def _prepare_vision_jpeg(bgr, max_width=1600):
 
 
 def _snap_crop_tight(bgr, box_2d):
-    """
-    Converts Gemini's [ymin, xmin, ymax, xmax] (0..1000) into pixel coords on the
-    high-res BGR image and trims excess outer white margins while adding neat padding.
-    """
     h, w = bgr.shape[:2]
     if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
         return None
@@ -126,7 +121,6 @@ def _snap_crop_tight(bgr, box_2d):
 
 
 def encode_png(bgr, enhance=True):
-    """Applies crisp unsharp masking when enabled and returns lossless PNG bytes."""
     img = bgr
     if enhance:
         blur = cv2.GaussianBlur(img, (0, 0), sigmaX=1.0)
@@ -138,7 +132,6 @@ def encode_png(bgr, enhance=True):
 
 
 def encode_preview_thumb(bgr, max_width=420):
-    """Returns a compact JPEG data URI for smooth live browser previews."""
     h, w = bgr.shape[:2]
     if w > max_width:
         scale = max_width / float(w)
@@ -157,15 +150,11 @@ def sanitize_filename(name):
 
 
 def analyze_page_image(image_bytes, page_number, enhance=True):
-    """
-    Runs Gemini Vision to separate Markdown text, LaTeX math, and real diagram bounding boxes,
-    then crops high-resolution PNG figures directly from the original page bytes in memory.
-    """
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is not set on the Python server.")
 
-    model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL_DEFAULT).strip() or GEMINI_MODEL_DEFAULT
+    model = (os.environ.get("GEMINI_MODEL") or GEMINI_MODEL_DEFAULT).strip() or GEMINI_MODEL_DEFAULT
 
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
