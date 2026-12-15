@@ -1,12 +1,16 @@
 import os
 import re
 import json
+import time
+import random
 import base64
 import cv2
 import numpy as np
 import requests
 
-GEMINI_MODEL_DEFAULT = "gemini-2.5-flash"
+GEMINI_MODEL_DEFAULT = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_DEFAULT = "gemini-3.5-flash,gemini-2.5-flash-lite"
+TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
 
 EXTRACTION_PROMPT = """You are a high-precision academic textbook & question-paper extractor.
 Analyze the provided single page image and return ONLY a valid JSON object matching this exact schema:
@@ -149,12 +153,78 @@ def sanitize_filename(name):
     return cleaned[:48] or "figure"
 
 
+def _get_candidate_models():
+    """Returns deduplicated ordered list of primary + fallback Gemini models."""
+    primary_raw = (os.environ.get("GEMINI_MODEL") or GEMINI_MODEL_DEFAULT).strip() or GEMINI_MODEL_DEFAULT
+    fallbacks_raw = os.environ.get("GEMINI_FALLBACK_MODELS", GEMINI_FALLBACK_DEFAULT)
+
+    models = []
+    for raw in [primary_raw, *fallbacks_raw.split(",")]:
+        cleaned = re.sub(r"^models/", "", raw.strip())
+        if cleaned and cleaned not in models:
+            models.append(cleaned)
+    return models
+
+
+def _call_gemini_with_retry(api_key, payload, max_retries_per_model=3):
+    """
+    Calls Gemini Vision with exponential backoff + jitter on transient 503/429/5xx
+    spikes and automatically fails over to fallback models if overload persists.
+    """
+    models = _get_candidate_models()
+    last_error = "Gemini Vision request failed."
+
+    for model_idx, model in enumerate(models):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+        for attempt in range(max_retries_per_model):
+            try:
+                resp = requests.post(
+                    url,
+                    params={"key": api_key},
+                    json=payload,
+                    timeout=90,
+                )
+            except requests.RequestException as exc:
+                last_error = f"Network timeout/error calling {model}: {exc}"
+                if attempt < max_retries_per_model - 1:
+                    delay = (1.5 * (2 ** attempt)) + random.uniform(0.2, 0.8)
+                    time.sleep(delay)
+                    continue
+                break
+
+            if resp.status_code < 400:
+                return resp.json()
+
+            last_error = f"Gemini Vision API error ({resp.status_code}) on {model}: {resp.text[:350]}"
+
+            # If a model name is deprecated/not found (404), jump immediately to fallback model
+            if resp.status_code == 404 and model_idx < len(models) - 1:
+                break
+
+            # Retry transient overload (503 UNAVAILABLE), rate limits (429), and 5xx errors
+            if resp.status_code in TRANSIENT_STATUS_CODES:
+                if attempt < max_retries_per_model - 1:
+                    retry_after = resp.headers.get("Retry-After")
+                    if retry_after and retry_after.isdigit():
+                        delay = min(15.0, max(1.0, float(retry_after)))
+                    else:
+                        delay = (2.0 * (2 ** attempt)) + random.uniform(0.25, 1.0)
+                    time.sleep(delay)
+                    continue
+                # Exhausted retries on current model -> try next fallback model if available
+                break
+
+            # Non-retryable client error (e.g. 400 invalid API key / bad payload)
+            raise RuntimeError(last_error)
+
+    raise RuntimeError(last_error)
+
+
 def analyze_page_image(image_bytes, page_number, enhance=True):
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is not set on the Python server.")
-
-    model = (os.environ.get("GEMINI_MODEL") or GEMINI_MODEL_DEFAULT).strip() or GEMINI_MODEL_DEFAULT
 
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -163,7 +233,6 @@ def analyze_page_image(image_bytes, page_number, enhance=True):
 
     vision_b64 = _prepare_vision_jpeg(bgr)
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [
             {
@@ -184,16 +253,7 @@ def analyze_page_image(image_bytes, page_number, enhance=True):
         },
     }
 
-    resp = requests.post(
-        url,
-        params={"key": api_key},
-        json=payload,
-        timeout=90,
-    )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Gemini Vision API error ({resp.status_code}): {resp.text[:350]}")
-
-    body = resp.json()
+    body = _call_gemini_with_retry(api_key, payload, max_retries_per_model=3)
     candidates = body.get("candidates") or []
     if not candidates:
         raise RuntimeError("Vision model returned no candidates for this page.")
